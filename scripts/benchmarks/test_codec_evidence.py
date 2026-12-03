@@ -210,7 +210,14 @@ class CodecEvidenceTests(unittest.TestCase):
     def test_measurement_records_creation_of_a_previously_absent_lock(self):
         self._measure_with_lock(initially_missing=True)
 
-    def _measure_with_lock(self, update_lock=False, initially_missing=False):
+    def test_stale_staging_cannot_fill_failed_sample_writes(self):
+        self._measure_with_lock(stale_staging=True, save_failure=True)
+
+    def test_staging_cleanup_preserves_other_subject_baselines(self):
+        self._measure_with_lock(stale_staging=True)
+
+    def _measure_with_lock(self, update_lock=False, initially_missing=False,
+                           stale_staging=False, save_failure=False):
         package = self.root / "crates/redis-tower-protocol"
         package.mkdir(parents=True)
         # Cargo metadata reuses a compatible lock, but may resolve a manifest
@@ -223,6 +230,12 @@ class CodecEvidenceTests(unittest.TestCase):
         workflow.write_text("workflow identity\n")
         executable = self.root / "built-codec"
         executable.write_bytes(b"stub compiled executable")
+        criterion = self.root / "target/criterion"
+        if stale_staging:
+            self.raw(criterion, "new", mean=200)
+            self.raw(criterion, "main", mean=200)
+            self.raw(criterion, "candidate", mean=120)
+            preserved = evidence.digest(criterion / "case/candidate/sample.json")
         package_id = "path+file:///private/example#redis-tower-protocol@0.1.4"
         metadata = {
             "packages": [{"id": package_id, "name": "redis-tower-protocol",
@@ -271,7 +284,17 @@ class CodecEvidenceTests(unittest.TestCase):
                 else:
                     self.assertEqual(argv[1:], [*evidence.SETTINGS, "main"])
                     measured.append(argv)
-                    self.raw(self.root / "target/criterion", "main")
+                    if save_failure:
+                        # Criterion can log failed sample/estimate saves and
+                        # still copy readable staging files to the saved label.
+                        staging = criterion / "case/new"
+                        staging.mkdir(parents=True, exist_ok=True)
+                        (staging / "benchmark.json").write_text(json.dumps({"full_id": "case"}))
+                        shutil.copytree(staging, criterion / "case/main")
+                        return subprocess.CompletedProcess(
+                            argv, 0, "measurement completed\n",
+                            "Permission denied saving sample.json and estimates.json\n")
+                    self.raw(criterion, "main")
                     stdout = "measured once\n"
             else:
                 self.fail(f"unexpected process, no Rust is allowed: {argv}")
@@ -308,7 +331,18 @@ class CodecEvidenceTests(unittest.TestCase):
                          [["actual-dependency-feature"], ["actual-codec-feature"]])
         self.comparison()
         result = evidence.seal(self.output, ["main"])
-        self.assertTrue(result["evidence_complete"], result["issues"])
+        if save_failure:
+            self.assertFalse(result["evidence_complete"], result["issues"])
+            self.assertTrue(any("sample.json" in issue for issue in result["issues"]))
+            self.assertIn("Permission denied", (self.output / "main/benchmark.stderr").read_text())
+            with self.assertRaises(evidence.EvidenceError):
+                evidence.verify(self.output)
+        else:
+            self.assertTrue(result["evidence_complete"], result["issues"])
+        if stale_staging:
+            self.assertEqual(evidence.digest(criterion / "case/candidate/sample.json"), preserved)
+            if not save_failure:
+                self.assertFalse((criterion / "case/new").exists())
 
     def test_failed_resolution_keeps_pre_post_locks_and_redacted_diagnostics(self):
         subject = self.output / "main"

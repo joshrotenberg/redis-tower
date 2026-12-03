@@ -252,6 +252,10 @@ output directory. The measured argv and allowlisted environment are retained;
 its settings remain one-second warmup, two-second measurement and 50 samples.
 The executable's list mode performs no measurements. The direct invocation,
 including the explicit environment overrides, is part of the recorded recipe.
+Before measuring a subject, the helper clears its old saved label and Criterion's
+per-case `new` staging results. A sample-write failure cannot reuse prior staging
+data as current evidence. Other subjects' named baselines remain available for
+comparison.
 
 Each subject first runs explicit `cargo metadata --format-version 1` resolution.
 Cargo reuses compatible locked versions and updates the lock when the subject's

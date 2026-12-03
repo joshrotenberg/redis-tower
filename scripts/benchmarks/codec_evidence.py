@@ -276,15 +276,17 @@ def measure(output: Path, label: str, expected_source: str,
         if not cases or len(cases) != len(set(cases)):
             raise EvidenceError("executable did not list unique benchmark cases")
         record["expected_cases"] = cases
-        # Remove only this label's old saved baselines. Cache/stale output cannot
-        # fill a missing measurement; other labels are needed by the comparator.
+        # Criterion copies its `new` staging files into the saved label even
+        # after a nonfatal save error. Clear both so old samples cannot fill a
+        # missing measurement. Keep the other labels needed by the comparator.
         if criterion.exists():
-            for old in sorted(criterion.rglob(label)):
-                if old.is_symlink():
-                    raise EvidenceError("stale baseline is a symlink")
-                if old.is_dir() and any((old / name).is_file() for name in
-                                        ("benchmark.json", "sample.json", "estimates.json")):
-                    shutil.rmtree(old)
+            for stale_label in (label, "new"):
+                for old in sorted(criterion.rglob(stale_label)):
+                    if old.is_symlink():
+                        raise EvidenceError("stale baseline is a symlink")
+                    if old.is_dir() and any((old / name).is_file() for name in
+                                            ("benchmark.json", "sample.json", "estimates.json")):
+                        shutil.rmtree(old)
         record["host_before"] = host()
         command(["ldd", str(saved)], package_root, subject / "dynamic-libraries",
                 record, required=False)
