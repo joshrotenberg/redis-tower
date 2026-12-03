@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ordered from the element's highest layer down to layer 0, and `None` for a
   missing key or element. The previous flat `Vec<(Bytes, Option<f64>)>` could
   not represent the per-layer reply and failed to parse on both protocols.
+  See the [VLINKS migration guide](../../docs/BINARY-DATA.md#vlinks-layered-results)
+  for updated calls, missing results, and selecting layer 0.
 
 ### Fixed
 

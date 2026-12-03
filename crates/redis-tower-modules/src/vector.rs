@@ -335,6 +335,47 @@ impl<'a, C: RedisExecutor> VectorSetClient<'a, C> {
     /// The result holds one list per HNSW layer the element belongs to,
     /// ordered from its highest layer down to layer 0; the last list is the
     /// densest. Returns `None` when the set or the element does not exist.
+    ///
+    /// # Migrating from the flat response
+    ///
+    /// The successful value changed from `Vec<SimilarityResult>` to
+    /// `Option<Vec<Vec<SimilarityResult>>>`; the `Result<_, RedisError>`
+    /// wrapper is unchanged. Handle `None`, then iterate layers and neighbors:
+    ///
+    /// ```no_run
+    /// use bytes::Bytes;
+    /// use redis_tower::{commands::VLinks, RedisConnection};
+    /// use redis_tower_modules::vector::{SimilarityResult, VectorSetClient};
+    ///
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut conn = RedisConnection::connect("127.0.0.1:6379").await?;
+    /// // The typed command returns tuples, with the same layer boundaries.
+    /// let layers: Option<Vec<Vec<(Bytes, Option<f64>)>>> = conn
+    ///     .execute(VLinks::new("embeddings", "doc:1").withscores())
+    ///     .await?;
+    /// let layer_zero = layers
+    ///     .and_then(|layers| layers.into_iter().last())
+    ///     .unwrap_or_default();
+    ///
+    /// let mut vset = VectorSetClient::new(&mut conn, "embeddings");
+    /// let layers: Option<Vec<Vec<SimilarityResult>>> = vset.links("doc:1").await?;
+    /// if let Some(layers) = layers {
+    ///     for (layer, neighbors) in layers.into_iter().rev().enumerate() {
+    ///         for hit in neighbors {
+    ///             println!("layer {layer}: {:?}: {:?}", hit.element, hit.score);
+    ///         }
+    ///     }
+    /// } else {
+    ///     println!("missing key or element");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// For only layer 0, use
+    /// `layers.and_then(|layers| layers.into_iter().last()).unwrap_or_default()`
+    /// after `?` when a missing result should be empty. Flattening all layers
+    /// discards their boundaries and can repeat an element.
     pub async fn links(
         &mut self,
         element: impl Into<CommandArg>,

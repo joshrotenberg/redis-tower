@@ -127,6 +127,88 @@ malformed UTF-8 can be normalized. Suggestion dictionary keys and payloads
 remain binary-safe. Suggestion responses preserve the exact bytes returned by
 the server rather than applying another client-side conversion.
 
+## VLINKS layered results
+
+The unreleased `VLINKS` correction changes both public response types. The
+previous flat types could not represent Redis's per-layer reply and failed to
+parse it under RESP2 and RESP3. Existing callers must update their type
+annotations and iteration:
+
+| API | Previous successful value | New successful value |
+|---|---|---|
+| `VLinks` (`Command::Response`) | `Vec<(Bytes, Option<f64>)>` | `Option<Vec<Vec<(Bytes, Option<f64>)>>>` |
+| `VectorSetClient::links` | `Vec<SimilarityResult>` | `Option<Vec<Vec<SimilarityResult>>>` |
+
+Both calls still return `Result<_, RedisError>`. After `?`, handle `None` for
+a missing key or element, then iterate one neighbor list per HNSW layer. The
+lists run from the element's highest layer down to layer 0. The last list is
+layer 0; a layer's list can be empty. `VLinks::withscores()` includes scores;
+without it each tuple's score is `None`. `VectorSetClient::links` always
+requests scores and keeps them in `SimilarityResult::score` (`Option<f64>`).
+
+Before, a typed command caller expected a flat list:
+
+```rust,ignore
+let neighbors: Vec<(Bytes, Option<f64>)> = client
+    .execute(VLinks::new("embeddings", "doc:1").withscores())
+    .await?;
+for (element, score) in neighbors {
+    println!("{element:?}: {score:?}");
+}
+```
+
+After, keep the layer boundaries and handle the missing result:
+
+```rust,ignore
+use bytes::Bytes;
+use redis_tower::commands::VLinks;
+
+let layers: Option<Vec<Vec<(Bytes, Option<f64>)>>> = client
+    .execute(VLinks::new("embeddings", "doc:1").withscores())
+    .await?;
+if let Some(layers) = layers {
+    for (layer, neighbors) in layers.into_iter().rev().enumerate() {
+        for (element, score) in neighbors {
+            println!("layer {layer}: {element:?}: {score:?}");
+        }
+    }
+} else {
+    println!("missing key or element");
+}
+```
+
+The same change applies to the module client. Replace a flat loop such as
+`for hit in vset.links("doc:1").await?` with:
+
+```rust,ignore
+use redis_tower_modules::vector::SimilarityResult;
+
+let layers: Option<Vec<Vec<SimilarityResult>>> = vset.links("doc:1").await?;
+if let Some(layers) = layers {
+    for (layer, neighbors) in layers.into_iter().rev().enumerate() {
+        for hit in neighbors {
+            println!("layer {layer}: {:?}: {:?}", hit.element, hit.score);
+        }
+    }
+} else {
+    println!("missing key or element");
+}
+```
+
+If the caller wants only layer 0 and treats a missing result as empty, select
+the last list explicitly. This works with either response type after `?`:
+
+```rust,ignore
+let neighbors = layers
+    .and_then(|layers| layers.into_iter().last())
+    .unwrap_or_default();
+```
+
+To combine all layers instead, use
+`layers.unwrap_or_default().into_iter().flatten().collect::<Vec<_>>()`.
+This discards layer boundaries and does not deduplicate elements that appear
+in several layers.
+
 ## Cluster routing
 
 Typed commands serialize a `CommandArg` directly into RESP bulk strings. The

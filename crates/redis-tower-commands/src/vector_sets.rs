@@ -987,12 +987,29 @@ impl Command for VInfo {
 /// densest neighbor list. Each neighbor carries its similarity score when
 /// WITHSCORES is set. Returns `None` when the key or element does not exist.
 ///
+/// # Migrating from the flat response
+///
+/// The response changed from `Vec<(Bytes, Option<f64>)>` to
+/// `Option<Vec<Vec<(Bytes, Option<f64>)>>>`. After executing the command,
+/// handle `None`, then iterate the layers before iterating neighbors. To
+/// select only layer 0, take the last list. Flattening all layers discards
+/// their boundaries and can repeat an element.
+///
 /// ```
+/// use bytes::Bytes;
 /// use redis_tower_commands::VLinks;
 /// use redis_tower_core::Command;
 ///
 /// let command = VLinks::new("embeddings", "doc:1").withscores();
 /// assert_eq!(command.name(), "VLINKS");
+///
+/// // Adapt a decoded response, treating a missing result as empty.
+/// let layers: <VLinks as Command>::Response =
+///     Some(vec![vec![], vec![(Bytes::from("doc:2"), Some(0.9))]]);
+/// let neighbors = layers
+///     .and_then(|layers| layers.into_iter().last())
+///     .unwrap_or_default();
+/// assert_eq!(neighbors, vec![(Bytes::from("doc:2"), Some(0.9))]);
 /// ```
 #[derive(Clone)]
 pub struct VLinks {

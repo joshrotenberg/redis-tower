@@ -12,7 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Pre-1.0 source compatibility:** `VectorSetClient::links` returns
   `Option<Vec<Vec<SimilarityResult>>>`: one list per HNSW layer, ordered from
   the element's highest layer down to layer 0, and `None` for a missing set or
-  element. It previously failed on every reply.
+  element. The previous flat `Vec<SimilarityResult>` could not represent the
+  per-layer reply and failed to parse it. The `Result<_, RedisError>` wrapper
+  is unchanged. See the [VLINKS migration guide](../../docs/BINARY-DATA.md#vlinks-layered-results)
+  for updated calls and selecting layer 0.
 
 ### Fixed
 
