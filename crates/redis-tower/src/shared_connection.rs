@@ -96,18 +96,24 @@ fn command_args(frame: &Frame) -> Option<&[Frame]> {
 }
 
 /// Return whether `XREAD`/`XREADGROUP` arguments request `BLOCK` before
-/// `STREAMS`. Option values are skipped so a group or consumer named `BLOCK`
-/// does not count.
+/// `STREAMS`. Redis accepts GROUP anywhere among the options. Skip its two
+/// binary values rather than assuming a fixed prefix, and stop before stream
+/// keys/IDs. Only option names use Redis's NUL-terminated comparisons.
 fn stream_read_blocks(args: &[Frame], group: bool) -> bool {
-    let mut index = if group { 3 } else { 0 };
+    let mut index = 0;
     while let Some(arg) = args.get(index).and_then(bulk_arg) {
+        // Redis compares stream option names with strcasecmp, so bytes after
+        // the first NUL do not participate. Values remain binary data.
+        let arg = arg.split(|byte| *byte == 0).next().unwrap_or_default();
         if arg.eq_ignore_ascii_case(b"BLOCK") {
             return true;
         }
         if arg.eq_ignore_ascii_case(b"STREAMS") {
             return false;
         }
-        index += if arg.eq_ignore_ascii_case(b"COUNT") {
+        index += if group && arg.eq_ignore_ascii_case(b"GROUP") {
+            3
+        } else if arg.eq_ignore_ascii_case(b"COUNT") {
             2
         } else {
             1
@@ -636,5 +642,194 @@ mod tests {
             panic!("expected a Redis error");
         };
         assert!(custom.contains("MY.BLOCKING.POP") && custom.contains("ConnectionPool"));
+    }
+
+    #[test]
+    fn review_stream_guard_walks_group_options_from_the_start() {
+        for parts in [
+            &[
+                "XREADGROUP",
+                "BLOCK",
+                "0",
+                "GROUP",
+                "g",
+                "c",
+                "STREAMS",
+                "s",
+                ">",
+            ][..],
+            &[
+                "XREADGROUP",
+                "COUNT",
+                "1",
+                "BLOCK",
+                "0",
+                "GROUP",
+                "g",
+                "c",
+                "STREAMS",
+                "s",
+                ">",
+            ],
+            &[
+                "XREADGROUP",
+                "NOACK",
+                "BLOCK",
+                "0",
+                "GROUP",
+                "g",
+                "c",
+                "STREAMS",
+                "s",
+                ">",
+            ],
+            &[
+                "XREADGROUP",
+                "GROUP",
+                "ignored",
+                "BLOCK",
+                "GROUP",
+                "g",
+                "STREAMS",
+                "BLOCK",
+                "0",
+                "STREAMS",
+                "s",
+                ">",
+            ],
+        ] {
+            let frame = cmd(parts);
+            assert!(
+                matches!(validate_shared_request(&frame), Err(RedisError::Redis(message)) if message.contains("XREADGROUP BLOCK")),
+                "{parts:?}"
+            );
+            assert!(
+                validate_shared_batch(std::slice::from_ref(&frame)).is_err(),
+                "{parts:?}"
+            );
+            assert!(
+                validate_shared_batch(&[cmd(&["MULTI"]), frame, cmd(&["EXEC"])]).is_err(),
+                "{parts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_stream_guard_matches_redis_nul_terminated_option_names() {
+        for parts in [
+            &["XREAD", "BLOCK\0tail", "0", "STREAMS", "s", "$"][..],
+            &[
+                "XREADGROUP",
+                "GROUP",
+                "g",
+                "c",
+                "bLoCk\0tail",
+                "0",
+                "STREAMS",
+                "s",
+                ">",
+            ],
+            &[
+                "XREADGROUP",
+                "COUNT\0tail",
+                "1",
+                "BLOCK\0tail",
+                "0",
+                "GROUP",
+                "g",
+                "c",
+                "STREAMS",
+                "s",
+                ">",
+            ],
+            &[
+                "XREADGROUP",
+                "GROUP\0tail",
+                "g",
+                "c",
+                "BLOCK\0tail",
+                "0",
+                "STREAMS\0tail",
+                "s",
+                ">",
+            ],
+        ] {
+            let frame = cmd(parts);
+            assert!(
+                matches!(validate_shared_request(&frame), Err(RedisError::Redis(message)) if message.contains("ConnectionPool")),
+                "{parts:?}"
+            );
+            assert!(
+                validate_shared_batch(std::slice::from_ref(&frame)).is_err(),
+                "{parts:?}"
+            );
+            assert!(
+                validate_shared_batch(&[cmd(&["MULTI"]), frame, cmd(&["EXEC"])]).is_err(),
+                "{parts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_stream_guard_preserves_binary_option_values() {
+        for parts in [
+            &[
+                "XREADGROUP",
+                "COUNT",
+                "1",
+                "NOACK",
+                "GROUP",
+                "BLOCK",
+                "STREAMS",
+                "STREAMS",
+                "BLOCK",
+                ">",
+            ][..],
+            &[
+                "XREADGROUP",
+                "GROUP\0tail",
+                "BLOCK\0group",
+                "STREAMS\0consumer",
+                "STREAMS\0tail",
+                "BLOCK\0key",
+                ">",
+            ],
+            &[
+                "XREADGROUP",
+                "NOACK\0tail",
+                "COUNT\0tail",
+                "1",
+                "GROUP\0tail",
+                "STREAMS",
+                "BLOCK",
+                "STREAMS\0tail",
+                "BLOCK",
+                ">",
+            ],
+            &[
+                "XREADGROUP",
+                "GROUP",
+                "ignored",
+                "BLOCK",
+                "GROUP",
+                "g",
+                "STREAMS",
+                "STREAMS",
+                "BLOCK",
+                ">",
+            ],
+            &[
+                "XREAD",
+                "COUNT\0tail",
+                "1",
+                "STREAMS\0tail",
+                "BLOCK\0key",
+                "0",
+            ],
+        ] {
+            let frame = cmd(parts);
+            validate_shared_request(&frame).unwrap_or_else(|error| panic!("{parts:?}: {error}"));
+            validate_shared_batch(&[frame]).unwrap_or_else(|error| panic!("{parts:?}: {error}"));
+        }
     }
 }

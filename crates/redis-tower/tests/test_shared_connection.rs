@@ -767,3 +767,305 @@ async fn review_guard_refused_watch_cleanup_retires_the_socket() {
         }
     }
 }
+
+fn stream_guard_raw(name: &str, args: &[&[u8]]) -> RawCommand {
+    args.iter()
+        .fold(RawCommand::new(name), |command, arg| command.arg(arg))
+}
+
+fn stream_guard_ordered_reads(key: &[u8], timeout: &[u8]) -> Vec<(&'static str, RawCommand)> {
+    vec![
+        (
+            "BLOCK before GROUP",
+            stream_guard_raw(
+                "XREADGROUP",
+                &[
+                    b"BLOCK", timeout, b"GROUP", b"g", b"c", b"STREAMS", key, b">",
+                ],
+            ),
+        ),
+        (
+            "COUNT before GROUP",
+            stream_guard_raw(
+                "XREADGROUP",
+                &[
+                    b"COUNT", b"1", b"BLOCK", timeout, b"GROUP", b"g", b"c", b"STREAMS", key, b">",
+                ],
+            ),
+        ),
+        (
+            "NOACK before GROUP",
+            stream_guard_raw(
+                "XREADGROUP",
+                &[
+                    b"NOACK", b"BLOCK", timeout, b"GROUP", b"g", b"c", b"STREAMS", key, b">",
+                ],
+            ),
+        ),
+        (
+            "COUNT and NOACK before GROUP",
+            stream_guard_raw(
+                "XREADGROUP",
+                &[
+                    b"COUNT", b"1", b"NOACK", b"BLOCK", timeout, b"GROUP", b"g", b"c", b"STREAMS",
+                    key, b">",
+                ],
+            ),
+        ),
+    ]
+}
+
+fn stream_guard_nul_reads(key: &[u8], timeout: &[u8]) -> Vec<(&'static str, RawCommand)> {
+    vec![
+        (
+            "XREAD NUL BLOCK",
+            stream_guard_raw("XREAD", &[b"BLOCK\0suffix", timeout, b"STREAMS", key, b"$"]),
+        ),
+        (
+            "XREADGROUP NUL BLOCK",
+            stream_guard_raw(
+                "XREADGROUP",
+                &[
+                    b"GROUP",
+                    b"g",
+                    b"c",
+                    b"BLOCK\0suffix",
+                    timeout,
+                    b"STREAMS",
+                    key,
+                    b">",
+                ],
+            ),
+        ),
+        (
+            "NUL COUNT before GROUP",
+            stream_guard_raw(
+                "XREADGROUP",
+                &[
+                    b"COUNT\0suffix",
+                    b"1",
+                    b"BLOCK\0suffix",
+                    timeout,
+                    b"GROUP",
+                    b"g",
+                    b"c",
+                    b"STREAMS",
+                    key,
+                    b">",
+                ],
+            ),
+        ),
+        (
+            "NUL GROUP and STREAMS",
+            stream_guard_raw(
+                "XREADGROUP",
+                &[
+                    b"GROUP\0suffix",
+                    b"g",
+                    b"c",
+                    b"BLOCK\0suffix",
+                    timeout,
+                    b"STREAMS\0suffix",
+                    key,
+                    b">",
+                ],
+            ),
+        ),
+    ]
+}
+
+/// Observe a potentially unguarded command with the default unlimited
+/// response wait. Always abort the owned worker before reporting a failure.
+async fn stream_guard_observe(
+    admin: &mut RedisConnection,
+    addr: &str,
+    protocol: ProtocolVersion,
+    command: RawCommand,
+) -> Result<(), String> {
+    let client = guard_client(addr, None, protocol).await;
+    let id = guard_client_id(&client).await;
+    let Frame::Integer(id_number) = id else {
+        panic!("CLIENT ID: {id:?}")
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(1), client.execute(command)).await;
+    let peer = admin
+        .execute(
+            RawCommand::new("CLIENT")
+                .arg("LIST")
+                .arg("ID")
+                .arg(id_number.to_string()),
+        )
+        .await;
+    let neighbor = tokio::time::timeout(Duration::from_millis(250), client.health_check()).await;
+    client.shutdown_handle().abort().await;
+    let detail = format!("{protocol:?}: outcome={outcome:?}; peer={peer:?}; neighbor={neighbor:?}");
+    eprintln!("{detail}");
+    if matches!(outcome, Ok(Err(RedisError::Redis(message))) if message.contains("ConnectionPool"))
+        && matches!(neighbor, Ok(Ok(())))
+    {
+        Ok(())
+    } else {
+        Err(detail)
+    }
+}
+
+async fn stream_guard_check_cases(nul_options: bool) {
+    let addr = common::redis_addr().await;
+    let mut admin = RedisConnection::connect(addr).await.unwrap();
+    let mut failures = Vec::new();
+    for protocol in [ProtocolVersion::Resp2, ProtocolVersion::Resp3] {
+        let key = format!("shared_guard:stream:{nul_options}:{protocol:?}");
+        admin.execute(Del::new(&key)).await.unwrap();
+        admin
+            .execute(stream_guard_raw(
+                "XGROUP",
+                &[b"CREATE", key.as_bytes(), b"g", b"$", b"MKSTREAM"],
+            ))
+            .await
+            .unwrap();
+        let finite = if nul_options {
+            stream_guard_nul_reads(key.as_bytes(), b"1")
+        } else {
+            stream_guard_ordered_reads(key.as_bytes(), b"1")
+        };
+        let infinite = if nul_options {
+            stream_guard_nul_reads(key.as_bytes(), b"0")
+        } else {
+            stream_guard_ordered_reads(key.as_bytes(), b"0")
+        };
+        let mut direct = RedisConnection::connect_with_config(
+            addr,
+            &ConnectionConfig::new().with_protocol(protocol),
+        )
+        .await
+        .unwrap();
+        for ((label, control), (_, command)) in finite.into_iter().zip(infinite) {
+            // Verify the server accepts this grammar; a finite dedicated
+            // read returns nil rather than a syntax error or group failure.
+            let accepted =
+                tokio::time::timeout(Duration::from_secs(2), direct.execute(control)).await;
+            eprintln!("{protocol:?} {label}: dedicated control={accepted:?}");
+            if !matches!(
+                accepted,
+                Ok(Ok(Frame::Null
+                    | Frame::Array(None)
+                    | Frame::BulkString(None)))
+            ) {
+                failures.push(format!(
+                    "{protocol:?} {label}: server did not accept the control"
+                ));
+                continue;
+            }
+            if let Err(detail) = stream_guard_observe(&mut admin, addr, protocol, command).await {
+                failures.push(format!("{label}: {detail}"));
+            }
+        }
+        admin.execute(Del::new(&key)).await.unwrap();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn review_stream_guard_reordered_group_options_are_rejected() {
+    stream_guard_check_cases(false).await;
+}
+
+#[tokio::test]
+async fn review_stream_guard_nul_terminated_options_are_rejected() {
+    stream_guard_check_cases(true).await;
+}
+
+/// GROUP/consumer names and stream keys are binary data, including option-
+/// looking prefixes. Only option positions have C-string matching semantics.
+#[tokio::test]
+async fn review_stream_guard_preserves_nonblocking_binary_names() {
+    let addr = common::redis_addr().await;
+    let mut admin = RedisConnection::connect(addr).await.unwrap();
+    for protocol in [ProtocolVersion::Resp2, ProtocolVersion::Resp3] {
+        for (key, group, consumer) in [
+            (&b"BLOCK"[..], &b"STREAMS"[..], &b"BLOCK"[..]),
+            (
+                &b"BLOCK\0key"[..],
+                &b"STREAMS\0group"[..],
+                &b"BLOCK\0consumer"[..],
+            ),
+        ] {
+            admin
+                .execute(stream_guard_raw("DEL", &[key]))
+                .await
+                .unwrap();
+            admin
+                .execute(stream_guard_raw(
+                    "XGROUP",
+                    &[b"CREATE", key, group, b"$", b"MKSTREAM"],
+                ))
+                .await
+                .unwrap();
+            let client = guard_client(addr, None, protocol).await;
+            for args in [
+                vec![
+                    &b"GROUP"[..],
+                    group,
+                    consumer,
+                    &b"STREAMS"[..],
+                    key,
+                    &b">"[..],
+                ],
+                vec![
+                    &b"COUNT"[..],
+                    &b"1"[..],
+                    &b"NOACK"[..],
+                    &b"GROUP"[..],
+                    group,
+                    consumer,
+                    &b"STREAMS"[..],
+                    key,
+                    &b">"[..],
+                ],
+                vec![
+                    &b"NOACK\0suffix"[..],
+                    &b"COUNT\0suffix"[..],
+                    &b"1"[..],
+                    &b"GROUP\0suffix"[..],
+                    group,
+                    consumer,
+                    &b"STREAMS\0suffix"[..],
+                    key,
+                    &b">"[..],
+                ],
+            ] {
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.execute(stream_guard_raw("XREADGROUP", &args)),
+                )
+                .await;
+                assert!(
+                    matches!(
+                        outcome,
+                        Ok(Ok(Frame::Null
+                            | Frame::Array(None)
+                            | Frame::BulkString(None)))
+                    ),
+                    "{protocol:?} {args:?}: {outcome:?}"
+                );
+            }
+            let read = client
+                .execute(stream_guard_raw("XREAD", &[b"STREAMS\0suffix", key, b"$"]))
+                .await;
+            let healthy = client.health_check().await;
+            client.shutdown_handle().abort().await;
+            admin
+                .execute(stream_guard_raw("DEL", &[key]))
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    read,
+                    Ok(Frame::Null | Frame::Array(None) | Frame::BulkString(None))
+                ),
+                "{read:?}"
+            );
+            healthy.unwrap();
+        }
+    }
+}

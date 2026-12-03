@@ -34,6 +34,9 @@ the other blocking pops, `XREAD` / `XREADGROUP` with `BLOCK`, `WAIT` /
 command whose `is_blocking()` is true, before anything is sent. Isolate blocking
 traffic on dedicated or pooled connections, and ensure the pool has enough
 independent slots for the maximum intended number of simultaneous blockers.
+Raw stream-read options are checked in any Redis-accepted order, including
+NUL-terminated option names. Group/consumer names and stream keys keep their
+binary contents and are not interpreted as options.
 
 Likewise, keep `PubSubConnection` and `MonitorStream` dedicated. Redis changes
 the connection's mode for pub/sub and MONITOR, and MONITOR itself has a large

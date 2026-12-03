@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- reject raw blocking stream reads with options before `GROUP` or NUL-terminated
+  option names accepted by Redis. The shared guard walks option positions and
+  skips binary group/consumer names and stream keys instead of treating them as
+  options
+
 - reject commands that break a connection shared by every clone before they
   reach the wire, with an error naming the dedicated API: subscriptions (RESP3
   replies are pushes, so the caller and every later caller hung; a raw
