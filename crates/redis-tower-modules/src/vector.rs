@@ -331,15 +331,60 @@ impl<'a, C: RedisExecutor> VectorSetClient<'a, C> {
     }
 
     /// Return the neighbour links of an element, with similarity scores.
+    ///
+    /// The result holds one list per HNSW layer the element belongs to,
+    /// ordered from its highest layer down to layer 0; the last list is the
+    /// densest. Returns `None` when the set or the element does not exist.
+    ///
+    /// # Migrating from the flat response
+    ///
+    /// The successful value changed from `Vec<SimilarityResult>` to
+    /// `Option<Vec<Vec<SimilarityResult>>>`; the `Result<_, RedisError>`
+    /// wrapper is unchanged. Handle `None`, then iterate layers and neighbors:
+    ///
+    /// ```no_run
+    /// use bytes::Bytes;
+    /// use redis_tower::{commands::VLinks, RedisConnection};
+    /// use redis_tower_modules::vector::{SimilarityResult, VectorSetClient};
+    ///
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut conn = RedisConnection::connect("127.0.0.1:6379").await?;
+    /// // The typed command returns tuples, with the same layer boundaries.
+    /// let layers: Option<Vec<Vec<(Bytes, Option<f64>)>>> = conn
+    ///     .execute(VLinks::new("embeddings", "doc:1").withscores())
+    ///     .await?;
+    /// let layer_zero = layers
+    ///     .and_then(|layers| layers.into_iter().last())
+    ///     .unwrap_or_default();
+    ///
+    /// let mut vset = VectorSetClient::new(&mut conn, "embeddings");
+    /// let layers: Option<Vec<Vec<SimilarityResult>>> = vset.links("doc:1").await?;
+    /// if let Some(layers) = layers {
+    ///     for (layer, neighbors) in layers.into_iter().rev().enumerate() {
+    ///         for hit in neighbors {
+    ///             println!("layer {layer}: {:?}: {:?}", hit.element, hit.score);
+    ///         }
+    ///     }
+    /// } else {
+    ///     println!("missing key or element");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// For only layer 0, use
+    /// `layers.and_then(|layers| layers.into_iter().last()).unwrap_or_default()`
+    /// after `?` when a missing result should be empty. Flattening all layers
+    /// discards their boundaries and can repeat an element.
     pub async fn links(
         &mut self,
         element: impl Into<CommandArg>,
-    ) -> Result<Vec<SimilarityResult>, RedisError> {
+    ) -> Result<Option<Vec<Vec<SimilarityResult>>>, RedisError> {
         let raw = self
             .conn
             .execute(VLinks::new(self.key.clone(), element).withscores())
             .await?;
-        Ok(to_results(raw))
+        Ok(raw.map(|layers| layers.into_iter().map(to_results).collect()))
     }
 
     /// Return one or more random elements from the set. A negative `count`
@@ -667,5 +712,37 @@ mod tests {
         let mut mock = MockRedis::new(vec![Frame::Integer(1)]);
         let mut vset = VectorSetClient::new(&mut mock, "k");
         assert!(vset.del_attr("a").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn links_returns_one_list_per_layer_in_both_protocols() {
+        // RESP2: each layer is a flat [name, score, ...] array.
+        let resp2 = Frame::Array(Some(vec![
+            Frame::Array(Some(vec![bulk("e2"), bulk("0.5")])),
+            Frame::Array(Some(vec![
+                bulk("e2"),
+                bulk("0.5"),
+                bulk("e3"),
+                bulk("0.25"),
+            ])),
+        ]));
+        // RESP3: each layer is a map of name to score.
+        let resp3 = Frame::Array(Some(vec![
+            Frame::Map(vec![(bulk("e2"), Frame::Double(0.5))]),
+            Frame::Map(vec![
+                (bulk("e2"), Frame::Double(0.5)),
+                (bulk("e3"), Frame::Double(0.25)),
+            ]),
+        ]));
+        let mut mock = MockRedis::new(vec![resp2, resp3, Frame::Null]);
+        let mut vset = VectorSetClient::new(&mut mock, "vs");
+        for _ in 0..2 {
+            let layers = vset.links("e1").await.unwrap().expect("element exists");
+            assert_eq!(layers.len(), 2);
+            assert_eq!(layers[0].len(), 1);
+            assert_eq!(layers[1][1].element, Bytes::from("e3"));
+            assert_eq!(layers[1][1].score, Some(0.25));
+        }
+        assert!(vset.links("missing").await.unwrap().is_none());
     }
 }
