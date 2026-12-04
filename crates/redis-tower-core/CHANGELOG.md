@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- keep strict Clippy compatible with rustls 0.23.48 by isolating its ring
+  provider deprecation allowance to one private helper; the explicit provider,
+  cipher suites, and certificate-verification policies are unchanged
 - use Redis fpconv's digit selection for RESP3 doubles decoded as `String`
   or `Bytes`, including rounding-boundary scores such as `1e23` and `-1e23`
   whose RESP2 text differs from Rust's shortest decimal representation
