@@ -31,9 +31,9 @@ tower-service = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"], optional = true }
-metrics-opentelemetry = { version = "0.24032.8", optional = true }
-opentelemetry_sdk = { version = "0.32", default-features = false, features = ["metrics"], optional = true }
-opentelemetry-stdout = { version = "0.32", default-features = false, features = ["metrics"], optional = true }
+metrics-opentelemetry = { version = "0.24033.1", optional = true }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
+opentelemetry-stdout = { version = "0.33.2", default-features = false, features = ["metrics"], optional = true }
 
 [[example]]
 name = "basic"
