@@ -91,6 +91,9 @@ impl TlsConfig {
 
     /// Create a TLS config using the rustls backend with system root certs.
     ///
+    /// Uses the explicitly selected ring provider, including when dependencies
+    /// enable another rustls backend. ring has no post-quantum algorithms.
+    ///
     /// The native root store (or its loading error) is cached on first use for
     /// the lifetime of the process. An empty native store uses the webpki bundle;
     /// loading failures with no usable native roots return an error instead.
@@ -326,11 +329,9 @@ impl TlsConfig {
         // this builder as well: downstream SDKs may enable aws-lc-rs through
         // Cargo feature unification, in which case rustls cannot infer one
         // process-wide default provider and `ClientConfig::builder()` panics.
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| RedisError::from(std::io::Error::other(error)))?;
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| RedisError::from(std::io::Error::other(error)))?;
         let builder = if self.accept_invalid_certs {
             builder
                 .dangerous()
@@ -340,8 +341,7 @@ impl TlsConfig {
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(HostnameBypassVerifier {
                     roots: self.rustls_root_store()?,
-                    algorithms: rustls::crypto::ring::default_provider()
-                        .signature_verification_algorithms,
+                    algorithms: ring_crypto_provider().signature_verification_algorithms,
                 }))
         } else {
             builder.with_root_certificates(self.rustls_root_store()?)
@@ -386,6 +386,19 @@ impl TlsConfig {
 
         Ok(RedisStream::Rustls(Box::new(tls_stream)))
     }
+}
+
+// Keep one explicit provider for the client and both custom verifiers, even
+// when another dependency enables a second rustls backend. rustls 0.23.48
+// deprecates ring because it lacks post-quantum algorithms; retaining this
+// backend preserves the existing cipher suites and signature algorithms.
+#[cfg(feature = "tls-rustls")]
+#[allow(
+    deprecated,
+    reason = "Retain the explicitly configured ring backend and its algorithms"
+)]
+fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// Share the native trust snapshot, including a useful failure, across connects.
@@ -481,7 +494,7 @@ impl rustls::client::danger::ServerCertVerifier for DangerousVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -583,7 +596,7 @@ aHzx7UOqMKxs4Csh4kTiDRmwUoIq9DISRM1uYUR5dR9MjoMk/NEt3Jxp\n\
 
     #[cfg(feature = "tls-rustls")]
     pub(crate) fn server_config() -> std::sync::Arc<rustls::ServerConfig> {
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(ring_crypto_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -594,6 +607,45 @@ aHzx7UOqMKxs4Csh4kTiDRmwUoIq9DISRM1uYUR5dR9MjoMk/NEt3Jxp\n\
             )
             .unwrap();
         std::sync::Arc::new(config)
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    #[test]
+    fn ring_provider_keeps_algorithms_and_verifiers_aligned() {
+        use rustls::client::danger::ServerCertVerifier;
+
+        let provider = ring_crypto_provider();
+        assert_eq!(
+            provider
+                .cipher_suites
+                .iter()
+                .map(|suite| suite.suite())
+                .collect::<Vec<_>>(),
+            rustls::crypto::ring::DEFAULT_CIPHER_SUITES
+                .iter()
+                .map(|suite| suite.suite())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            provider
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect::<Vec<_>>(),
+            rustls::crypto::ring::DEFAULT_KX_GROUPS
+                .iter()
+                .map(|group| group.name())
+                .collect::<Vec<_>>()
+        );
+        let schemes = provider
+            .signature_verification_algorithms
+            .supported_schemes();
+        assert_eq!(DangerousVerifier.supported_verify_schemes(), schemes);
+        let hostname_bypass = HostnameBypassVerifier {
+            roots: Arc::new(rustls::RootCertStore::empty()),
+            algorithms: provider.signature_verification_algorithms,
+        };
+        assert_eq!(hostname_bypass.supported_verify_schemes(), schemes);
     }
 
     #[cfg(feature = "tls-rustls")]
@@ -616,14 +668,12 @@ aHzx7UOqMKxs4Csh4kTiDRmwUoIq9DISRM1uYUR5dR9MjoMk/NEt3Jxp\n\
         // The full mTLS client config (custom roots + client cert) builds.
         let certs = parse_certs_pem(TEST_CERT.as_bytes()).unwrap();
         let key = parse_private_key_pem(TEST_KEY.as_bytes()).unwrap();
-        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(tls.rustls_root_store().unwrap())
-        .with_client_auth_cert(certs, key)
-        .expect("mTLS client config should build");
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(tls.rustls_root_store().unwrap())
+            .with_client_auth_cert(certs, key)
+            .expect("mTLS client config should build");
     }
 
     #[cfg(feature = "tls-rustls")]
@@ -638,17 +688,15 @@ aHzx7UOqMKxs4Csh4kTiDRmwUoIq9DISRM1uYUR5dR9MjoMk/NEt3Jxp\n\
     /// A real TLS handshake on an ephemeral port, without a Redis process.
     #[cfg(feature = "tls-rustls")]
     async fn handshake(tls: TlsConfig, hostname: &str) -> Result<(), RedisError> {
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            parse_certs_pem(SERVER_CERT.as_bytes()).unwrap(),
-            parse_private_key_pem(TEST_KEY.as_bytes()).unwrap(),
-        )
-        .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                parse_certs_pem(SERVER_CERT.as_bytes()).unwrap(),
+                parse_private_key_pem(TEST_KEY.as_bytes()).unwrap(),
+            )
+            .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = async move {
@@ -766,18 +814,16 @@ aHzx7UOqMKxs4Csh4kTiDRmwUoIq9DISRM1uYUR5dR9MjoMk/NEt3Jxp\n\
             .await
             .expect("certificate bypass must retain its existing behavior");
         }
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(
-            TlsConfig::default_rustls()
-                .with_root_ca_pem(TEST_CERT)
-                .rustls_root_store()
-                .unwrap(),
-        )
-        .with_no_client_auth();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(
+                TlsConfig::default_rustls()
+                    .with_root_ca_pem(TEST_CERT)
+                    .rustls_root_store()
+                    .unwrap(),
+            )
+            .with_no_client_auth();
         handshake(
             TlsConfig::from_rustls_config(Arc::new(config)).danger_accept_invalid_hostnames(true),
             "localhost",
