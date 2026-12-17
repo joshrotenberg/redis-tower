@@ -43,10 +43,12 @@ mod error;
 pub mod session;
 pub mod streams;
 pub mod unary;
+mod value;
 
 pub use backend::Backend;
 pub use call::Call;
 pub use error::{DOMAIN_ADAPTER, DOMAIN_REDIS, to_status};
+pub use value::value_from_frame;
 
 use redis_tower::RedisExecutor;
 use tonic::service::{Routes, RoutesBuilder};
