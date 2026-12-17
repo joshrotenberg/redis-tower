@@ -5,11 +5,12 @@ use redis_tower::commands::{ZRange, ZRevRangeWithScores};
 use redis_tower::{Command, Frame, RedisError, RedisExecutor};
 use tonic::{Request, Response, Status};
 
+use crate::Backend;
 use crate::pb::sorted_sets_server::SortedSets;
 use crate::pb::{
     ScoredMember, ZrangeRequest, ZrangeResponse, ZrangeWithScoresRequest, ZrangeWithScoresResponse,
 };
-use crate::{Backend, Call};
+use crate::unary::{Reply, Rpc, run};
 
 /// The `redistower.v1.SortedSets` service over any redis-tower executor.
 #[derive(Clone)]
@@ -33,31 +34,49 @@ where
         &self,
         request: Request<ZrangeRequest>,
     ) -> Result<Response<ZrangeResponse>, Status> {
-        let call = Call::of(&request)?;
-        let ZrangeRequest { key, start, stop } = request.into_inner();
-        let members = self
-            .backend
-            .run(call, ZRange::new(key, start, stop))
-            .await?;
-        Ok(Response::new(ZrangeResponse { members }))
+        run(&self.backend, request).await
     }
 
     async fn zrange_with_scores(
         &self,
         request: Request<ZrangeWithScoresRequest>,
     ) -> Result<Response<ZrangeWithScoresResponse>, Status> {
-        let call = Call::of(&request)?;
-        let ZrangeWithScoresRequest { key, start, stop } = request.into_inner();
-        let pairs = self
-            .backend
-            .run(call, ZRangeWithScores { key, start, stop })
-            .await?;
-        Ok(Response::new(ZrangeWithScoresResponse {
+        run(&self.backend, request).await
+    }
+}
+
+impl Rpc for ZrangeRequest {
+    type Command = ZRange;
+    type Response = ZrangeResponse;
+
+    fn command(self) -> Result<ZRange, Status> {
+        Ok(ZRange::new(self.key, self.start, self.stop))
+    }
+
+    fn response(members: Reply<Self>) -> Result<ZrangeResponse, Status> {
+        Ok(ZrangeResponse { members })
+    }
+}
+
+impl Rpc for ZrangeWithScoresRequest {
+    type Command = ZRangeWithScores;
+    type Response = ZrangeWithScoresResponse;
+
+    fn command(self) -> Result<ZRangeWithScores, Status> {
+        Ok(ZRangeWithScores {
+            key: self.key,
+            start: self.start,
+            stop: self.stop,
+        })
+    }
+
+    fn response(pairs: Reply<Self>) -> Result<ZrangeWithScoresResponse, Status> {
+        Ok(ZrangeWithScoresResponse {
             members: pairs
                 .into_iter()
                 .map(|(member, score)| ScoredMember { member, score })
                 .collect(),
-        }))
+        })
     }
 }
 
@@ -66,7 +85,7 @@ where
 /// redis-tower-commands has `ZRevRangeWithScores` but no ascending
 /// counterpart, so the command is defined here through the public [`Command`]
 /// trait.
-struct ZRangeWithScores {
+pub(crate) struct ZRangeWithScores {
     key: Bytes,
     start: i64,
     stop: i64,
