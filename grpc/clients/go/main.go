@@ -310,6 +310,11 @@ func main() {
 		emit("14 deadline unary", "no error")
 	}
 
+	// The abandoned script is still running in Redis. The next call queues
+	// behind it and must get its own reply, not the script's.
+	get = must(stringsClient.Get(ctx, &pb.GetRequest{Key: []byte("m5:str")}))
+	emit("14 get after deadline", "value="+opt(get.Value))
+
 	// 15: a deadline on a stream with nothing to deliver.
 	quietCtx, cancelQuiet := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	quiet := must(pubsub.Subscribe(quietCtx, &pb.SubscribeRequest{Channels: [][]byte{[]byte("m5:quiet")}}))

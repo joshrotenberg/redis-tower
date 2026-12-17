@@ -256,6 +256,11 @@ def main():
     except grpc.RpcError as err:
         emit("14 deadline unary", f"code={err.code().name}({err.code().value[0]})")
 
+    # The abandoned script is still running in Redis. The next call queues
+    # behind it and must get its own reply, not the script's.
+    resp = strings.Get(strings_pb2.GetRequest(key=b"m5:str"), timeout=T)
+    emit("14 get after deadline", "value=" + opt(resp, "value"))
+
     # 15: a deadline on a stream with nothing to deliver.
     call = pubsub.Subscribe(
         pubsub_pb2.SubscribeRequest(channels=[b"m5:quiet"]), timeout=0.5
