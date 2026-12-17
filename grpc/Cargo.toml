@@ -32,3 +32,22 @@ tonic-prost-build = "0.14"
 
 [dev-dependencies]
 redis-server-wrapper = "0.4.3"
+# Track D: the stack example and the transport benchmark.
+http = "1"
+http-body = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+pin-project-lite = "0.2"
+tokio = { version = "1.47", features = ["io-util"] }
+tower = { version = "0.5", features = ["limit", "timeout", "util"] }
+
+# `test = true` makes `cargo test` build the example with the test harness and
+# run the `#[tokio::test]` inside it, so "the example runs" is checked.
+[[example]]
+name = "stack"
+test = true
+
+# A plain binary. `cargo bench --bench transports` measures; any other
+# invocation (`cargo test --benches`) runs a short smoke pass.
+[[bench]]
+name = "transports"
+harness = false
