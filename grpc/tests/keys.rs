@@ -45,7 +45,11 @@ async fn scan_returns_every_seeded_key_and_the_stream_ends() {
 
     // 500 keys at 50 per page cannot arrive in one SCAN, so the cursor loop
     // ran on the server.
-    assert!(pages.len() > 1, "expected several pages, got {}", pages.len());
+    assert!(
+        pages.len() > 1,
+        "expected several pages, got {}",
+        pages.len()
+    );
     assert!(pages.iter().all(|page| !page.is_empty()));
     let returned: HashSet<Bytes> = pages.into_iter().flatten().collect();
     assert_eq!(returned, seeded);
