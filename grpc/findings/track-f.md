@@ -37,8 +37,9 @@ oneofs generated                       20
 nested messages generated              62
 ```
 
-All 16 groups compile with the vendored `protoc` 3.3.0: 5435 lines, 351
-RPCs, 764 messages. The rules are the docstring of the script, twelve lines.
+All 16 groups compile with the `protoc` that the build vendors (libprotoc
+36.2): 5435 lines, 351 RPCs, 764 messages. The rules are the docstring of
+the script.
 
 268 of 351 requests (76%) are empty or flat. The 83 that need structure are
 where the rules had to make a choice: a choice between bare tokens became an
@@ -58,7 +59,7 @@ message GetResponse {
 }
 ```
 
-The hand-written protos give six of their seven unary RPCs a typed reply
+Track A's protos give six of their seven unary RPCs a typed reply
 (`optional bytes value`, `bool applied`, `repeated HashField fields`, and so
 on). `Eval` is the seventh, and its reply is `Value` by hand too. Typed
 replies were the first aim of the spike, and they are the half a generator
@@ -107,8 +108,8 @@ rule, and it cannot be applied by a rule that only sees arguments.
 
 A floor for how often this happens: 26 tokens in 16 commands are named
 `WITH...` (`WITHSCORES` 8, `WITHCOORD` 5, `WITHDIST` 5, `WITHHASH` 5, and
-four others). `GET` on `SET` and `COUNT` on `SPOP` or `LPOP` are further
-cases that no name gives away.
+four others). `GET` on `SET`, and the optional `count` of `SPOP` and `LPOP`
+(one element becomes a list), are further cases that no name gives away.
 
 ## 5. The generated request can be wrong where the hand-written one cannot
 
@@ -171,7 +172,7 @@ shape of call it should be.
 | Metadata | Generated | By hand | Why by hand |
 |---|---|---|---|
 | `string` for a script | `bytes script` | `string script` | Lua source is text |
-| `string` for a stream ID | `bytes id` | `string id` | IDs are ASCII and are compared as text |
+| `string` for a stream ID | `bytes id` | `string id` | an ID is ASCII, `1526919030474-55` |
 | `string` for `ZRANGE` bounds | `bytes start` | `sint64 start` | by hand only the index form exists |
 | `integer` | `int64` everywhere | `sint64`, `uint32`, `uint64` | sign and range are not in the metadata |
 
@@ -209,8 +210,8 @@ Nested types take their parent's name, which is correct and unpleasant:
 | `scripting` | `Scripting` | `Scripting` |
 | `transactions` | `Transactions` | `Transactions` |
 
-Six of eight need a table. `String` is also a type name in most target
-languages.
+Six of eight need a table. `String` is also a type name in Java, Rust and
+JavaScript.
 
 ## 11. Deprecation carries over at no cost
 
