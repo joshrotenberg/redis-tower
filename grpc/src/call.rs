@@ -1,9 +1,12 @@
 //! Per-call context read from request metadata.
 
+use std::future::Future;
 use std::time::Duration;
 
 use tokio::time::Instant;
-use tonic::{Request, Status};
+use tonic::{Code, Request, Status};
+
+use crate::error::adapter_status;
 
 /// What a handler needs from the request besides its message.
 ///
@@ -26,7 +29,13 @@ impl Call {
                     .to_str()
                     .ok()
                     .and_then(parse_grpc_timeout)
-                    .ok_or_else(|| Status::invalid_argument("malformed grpc-timeout header"))?;
+                    .ok_or_else(|| {
+                        adapter_status(
+                            Code::InvalidArgument,
+                            "INVALID_TIMEOUT",
+                            "malformed grpc-timeout header",
+                        )
+                    })?;
                 Some(Instant::now() + timeout)
             }
         };
@@ -36,6 +45,32 @@ impl Call {
     /// When the caller stops waiting, if it said.
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
+    }
+
+    /// Run `work` until it finishes or the call's deadline passes.
+    ///
+    /// For work that is more than one command, where [`Backend::run`] does
+    /// not apply: opening a dedicated connection, a transaction, the setup of
+    /// a stream. A missed deadline is `DEADLINE_EXCEEDED` with the reason
+    /// `COMMAND_TIMEOUT`, the same as a single command gives. `work` is
+    /// dropped at that point, so it must be safe to abandon between awaits.
+    ///
+    /// [`Backend::run`]: crate::Backend::run
+    pub async fn within<T>(
+        &self,
+        work: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        match self.deadline {
+            None => work.await,
+            Some(deadline) => match tokio::time::timeout_at(deadline, work).await {
+                Ok(result) => result,
+                Err(_) => Err(adapter_status(
+                    Code::DeadlineExceeded,
+                    "COMMAND_TIMEOUT",
+                    "the call's deadline passed before the work finished",
+                )),
+            },
+        }
     }
 }
 
@@ -62,7 +97,53 @@ fn parse_grpc_timeout(value: &str) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
+    use tonic_types::StatusExt;
+
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn within_passes_the_result_through_without_a_deadline() {
+        let call = Call::default();
+        assert_eq!(call.within(async { Ok(7) }).await.unwrap(), 7);
+        let failed = call
+            .within(async { Err::<(), _>(Status::not_found("gone")) })
+            .await
+            .unwrap_err();
+        assert_eq!(failed.code(), Code::NotFound);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn within_ends_work_that_outlives_the_deadline() {
+        let call = Call {
+            deadline: Some(Instant::now() + Duration::from_millis(50)),
+        };
+        let status = call
+            .within(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        let info = status.get_details_error_info().expect("an ErrorInfo");
+        assert_eq!(info.domain, crate::DOMAIN_ADAPTER);
+        assert_eq!(info.reason, "COMMAND_TIMEOUT");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn within_lets_work_finish_before_the_deadline() {
+        let call = Call {
+            deadline: Some(Instant::now() + Duration::from_secs(60)),
+        };
+        let value = call
+            .within(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok("done")
+            })
+            .await
+            .unwrap();
+        assert_eq!(value, "done");
+    }
 
     #[test]
     fn parses_every_unit() {

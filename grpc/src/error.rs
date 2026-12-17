@@ -43,6 +43,17 @@ pub fn to_status(error: RedisError) -> Status {
     Status::with_error_details(code, message, details)
 }
 
+/// A status for a condition raised on this side of Redis.
+///
+/// It has the same `ErrorInfo` shape as [`to_status`] gives a redis-tower
+/// error, with [`DOMAIN_ADAPTER`] as the domain, so a caller branches on
+/// `reason` the same way for both. Reasons are `UPPER_SNAKE_CASE`; the ones
+/// in use are listed in `PLAN.md`.
+pub fn adapter_status(code: Code, reason: &str, message: impl Into<String>) -> Status {
+    let details = ErrorDetails::with_error_info(reason, DOMAIN_ADAPTER, HashMap::new());
+    Status::with_error_details(code, message, details)
+}
+
 /// The status code for a server error, chosen by its leading word.
 ///
 /// `ERR` is Redis's catch-all: syntax errors, wrong arity and bad integers all
@@ -101,6 +112,16 @@ mod tests {
         status
             .get_details_error_info()
             .expect("status carries an ErrorInfo detail")
+    }
+
+    #[test]
+    fn adapter_status_uses_the_adapter_domain() {
+        let status = adapter_status(Code::ResourceExhausted, "SLOW_SUBSCRIBER", "too slow");
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), "too slow");
+        let info = error_info(&status);
+        assert_eq!(info.domain, DOMAIN_ADAPTER);
+        assert_eq!(info.reason, "SLOW_SUBSCRIBER");
     }
 
     #[test]

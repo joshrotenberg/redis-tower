@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use redis_tower::{Command, MultiplexedClient, RedisError, RedisExecutor, WithDeadline};
+use redis_tower::{
+    Command, MultiplexedClient, RedisConnection, RedisError, RedisExecutor, WithDeadline,
+};
 use tonic::Status;
 
 use crate::{Call, to_status};
@@ -10,8 +12,8 @@ use crate::{Call, to_status};
 /// A redis-tower executor plus the URL it was built from.
 ///
 /// Unary commands share the executor. Work that needs a connection of its own
-/// (a subscription, a blocking read, a WATCH session) opens one from
-/// [`Backend::url`].
+/// (a subscription, a blocking read, a WATCH window) takes one from
+/// [`Backend::connection`].
 #[derive(Clone)]
 pub struct Backend<E> {
     executor: E,
@@ -41,6 +43,20 @@ where
     /// The URL dedicated connections are opened from.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// A connection that belongs to one call.
+    ///
+    /// For state Redis keeps per connection: subscriptions, a blocking read,
+    /// the window between WATCH and EXEC. The caller owns it; dropping it
+    /// closes the socket, which is what undoes that state on the Redis side.
+    ///
+    /// Each call opens a new connection. Nothing is pooled, so this costs a
+    /// TCP connect and a handshake every time.
+    pub async fn connection(&self) -> Result<RedisConnection, Status> {
+        RedisConnection::connect_url(&self.url)
+            .await
+            .map_err(to_status)
     }
 
     /// A handle to the shared executor.

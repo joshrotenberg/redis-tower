@@ -28,12 +28,12 @@ workspace's gates see it.
 | # | Milestone | Done when | Track | State |
 |---|---|---|---|---|
 | M0 | Contract and skeleton | A tonic `Get` round trip passes against a real `redis-server` | Lead | Done |
-| M1 | Unary: `Set`, `Mget`, `Hgetall`, `Zrange`, `ZrangeWithScores`, `Eval`; an end-to-end deadline test | Tests pass, including a wrong-type error and an exceeded deadline | A | Open |
-| M2 | Streams: `Scan`, `Subscribe`, `Xreadgroup` with acks | Cancelling a client stream unsubscribes; the pending count returns to zero after acks | B | Open |
-| M3 | Sessions: MULTI/EXEC batch, and a decision on WATCH | A conflicting write aborts the transaction and the caller sees `ABORTED` | A | Open |
-| M4 | Stack demo: mounted beside a toy service under a stock tower layer; Unix socket listener; in-process transport | The example runs | D | Open |
-| M5 | Clients: stock Python and Go stubs running the same scenario | Both pass against the sidecar | C | Open |
-| M6 | Measure: direct redis-tower against gRPC over TCP, Unix socket and in-process | A table of numbers with the command lines that produced them | D | Open |
+| M1 | Unary: `Set`, `Mget`, `Hgetall`, `Zrange`, `ZrangeWithScores`, `Eval`; an end-to-end deadline test | Tests pass, including a wrong-type error and an exceeded deadline | A | Done, in #775 |
+| M2 | Streams: `Scan`, `Subscribe`, `Xreadgroup` with acks | Cancelling a client stream unsubscribes; the pending count returns to zero after acks | B | Done, in #774 |
+| M3 | Sessions: MULTI/EXEC batch, and a decision on WATCH | A conflicting write aborts the transaction and the caller sees `ABORTED` | A | In progress |
+| M4 | Stack demo: mounted beside a toy service under a stock tower layer; Unix socket listener; in-process transport | The example runs | D | In progress |
+| M5 | Clients: stock Python and Go stubs running the same scenario | Both pass against the sidecar | C | In progress |
+| M6 | Measure: direct redis-tower against gRPC over TCP, Unix socket and in-process | A table of numbers with the command lines that produced them | D | In progress |
 | M7 | Stretch: generate protos for one command group and diff against the hand-written ones | Diff reviewed | none | Open |
 | M8 | Stretch: a RESP listener in front of the same stack | A stock Redis client connects through it | none | Open |
 
@@ -114,15 +114,33 @@ tests behave.
 | Services | One per Redis command group, matching the `redis-tower-commands` modules: `Strings`, `Hashes`, `SortedSets`, `Scripting`, `Keys`, `PubSub`, `Streams`, `Transactions`. |
 | RPC names | One Redis token is one word: `MGET` is `Mget`, `HGETALL` is `Hgetall`. A token separator in Redis is a word boundary: `CLIENT LIST` is `ClientList`. |
 | Messages | Each RPC has its own `<Rpc>Request` and `<Rpc>Response`. |
-| One reply type | An option that changes the reply shape becomes a separate RPC: `Zrange` and `ZrangeWithScores`. No `oneof` replies. |
+| One reply type | An option that changes the reply shape becomes a separate RPC: `Zrange` and `ZrangeWithScores`. A unary reply is never a `oneof`. A stream whose events differ in kind (a confirmation and a message, a delivery and an acknowledgement) carries one `oneof event`: see D6. |
 | Keys and values | `bytes`. Never `string`. |
 | Absence | `optional` for a value that may be missing. A nil that means "condition not met" is a `bool`. |
 | Durations | `google.protobuf.Duration`, not a number with a unit in the field name. |
 | Field names | Not a keyword in a common target language: `pattern`, not `match`; `type_filter`, not `type`. |
 | Dynamic replies | `Value`, only when the shape cannot be fixed statically. |
-| Errors | A gRPC status code plus a `google.rpc.ErrorInfo` detail. `domain` is `redis` when the server raised it and `reason` is the error's first word; `domain` is `redis-tower` for a condition raised on this side. The table is in `src/error.rs`. |
-| Deadlines | Read `grpc-timeout` through `Call::of` and run commands through `Backend::run`, which carries the deadline to redis-tower. |
+| Errors | A gRPC status code plus a `google.rpc.ErrorInfo` detail, on every status. `domain` is `redis` when the server raised it and `reason` is the error's first word: the table is in `src/error.rs`. `domain` is `redis-tower` for a condition raised on this side: build it with `adapter_status` and list the reason below. |
+| Deadlines | Read `grpc-timeout` through `Call::of`. One command runs through `Backend::run`, which carries the deadline to redis-tower. Work that is more than one command (a transaction, opening a stream) runs inside `Call::within`. |
+| Dedicated connections | State Redis keeps per connection (subscriptions, a blocking read, a WATCH window) lives on a connection from `Backend::connection`, owned by the call and dropped when the call ends. |
 | Streams | Ephemeral (`PubSubMessage`) and durable (`StreamEntry`) are different types. A subscription confirms it is active before delivering. |
+
+## Adapter reasons
+
+`ErrorInfo.reason` values under the domain `redis-tower`. Add a row when a
+handler introduces one.
+
+| Reason | Code | Raised when |
+|---|---|---|
+| `COMMAND_TIMEOUT` | `DEADLINE_EXCEEDED` | The call's deadline passed before Redis answered |
+| `INVALID_TIMEOUT` | `INVALID_ARGUMENT` | `grpc-timeout` is present but malformed |
+| `CONNECT_TIMEOUT`, `CONNECTION_FAILED`, `CONNECTION_CLOSED`, `RECONNECT_FAILED`, `CIRCUIT_OPEN` | `UNAVAILABLE` | redis-tower could not reach Redis |
+| `QUEUE_FULL`, `POOL_ACQUISITION_TIMEOUT` | `RESOURCE_EXHAUSTED` | redis-tower is saturated |
+| `TRANSACTION_ABORTED` | `ABORTED` | redis-tower gave up retrying a WATCH conflict |
+| `PROTOCOL_ERROR`, `UNEXPECTED_RESPONSE`, `TYPE_MISMATCH`, `INDEX_OUT_OF_BOUNDS`, `INVALID_URL`, `CONNECTION_IN_USE` | `INTERNAL` | A reply did not have the shape the command expects, or the adapter is misconfigured |
+| `UNCLASSIFIED` | `UNKNOWN` | A redis-tower error this table does not know |
+| `SLOW_SUBSCRIBER` | `RESOURCE_EXHAUSTED` | Track B: a subscriber fell further behind than its buffer |
+| `NO_SUBSCRIPTIONS`, `START_REQUIRED`, `ACK_REQUIRED`, `UNKNOWN_STREAM`, `INVALID_START`, `NO_IDS`, `NO_FIELDS` | `INVALID_ARGUMENT` | Track B: a streaming request this side refuses before asking Redis; see `src/streams/` |
 
 ## Decisions
 
@@ -133,3 +151,4 @@ tests behave.
 | D3 | Package `redistower.v1` | `redis.v1` cannot be imported in Python when redis-py is installed. |
 | D4 | One Redis token is one word in RPC names | The only rule a generator can apply without a word-boundary table. |
 | D5 | Vendored `protoc` | The crate builds on a machine without a protobuf compiler. |
+| D6 | An event stream may carry one `oneof event` | `Subscribe` has to confirm before it delivers and `Xreadgroup` has to answer an ack; two RPCs cannot share one connection's state. Unary replies stay single-typed. From `findings/track-b.md`. |

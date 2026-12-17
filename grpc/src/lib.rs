@@ -46,7 +46,7 @@ pub mod unary;
 
 pub use backend::Backend;
 pub use call::Call;
-pub use error::{DOMAIN_ADAPTER, DOMAIN_REDIS, to_status};
+pub use error::{DOMAIN_ADAPTER, DOMAIN_REDIS, adapter_status, to_status};
 
 use redis_tower::RedisExecutor;
 use tonic::service::{Routes, RoutesBuilder};
