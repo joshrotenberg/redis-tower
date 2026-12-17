@@ -1,16 +1,29 @@
-//! Work that spans more than one command on one connection. Track A (M3).
+//! Work that spans more than one command. Track A (M3).
 //!
-//! MULTI/EXEC batches and WATCH sessions. See the open design point at the
-//! top of `proto/redistower/v1/transactions.proto`.
+//! | Service | RPC | Shape | Connection |
+//! |---|---|---|---|
+//! | [`TransactionsService`] | `Exec` | unary | shared executor |
+//! | [`TransactionsService`] | `Exec` with conditions | unary | one per call |
+//!
+//! There is no session: WATCH became a list of conditions on `Exec`. The
+//! reasoning is at the top of `proto/redistower/v1/transactions.proto`.
 
-use redis_tower::RedisExecutor;
+mod transactions;
+
+use redis_tower::{RedisExecutor, TransactionExecutor};
 use tonic::service::RoutesBuilder;
 
 use crate::Backend;
+use crate::pb::transactions_server::TransactionsServer;
+
+pub use transactions::TransactionsService;
 
 /// Add every implemented session service to `routes`.
-pub(crate) fn register<E>(_routes: &mut RoutesBuilder, _backend: &Backend<E>)
+pub(crate) fn register<E>(routes: &mut RoutesBuilder, backend: &Backend<E>)
 where
-    E: RedisExecutor + Clone + Send + Sync + 'static,
+    E: RedisExecutor + TransactionExecutor + Clone + Send + Sync + 'static,
 {
+    routes.add_service(TransactionsServer::new(TransactionsService::new(
+        backend.clone(),
+    )));
 }

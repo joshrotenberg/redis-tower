@@ -50,7 +50,7 @@ pub use call::Call;
 pub use error::{DOMAIN_ADAPTER, DOMAIN_REDIS, adapter_status, to_status};
 pub use value::value_from_frame;
 
-use redis_tower::RedisExecutor;
+use redis_tower::{RedisExecutor, TransactionExecutor};
 use tonic::service::{Routes, RoutesBuilder};
 
 /// Build every implemented `redistower.v1` service over one [`Backend`].
@@ -59,7 +59,7 @@ use tonic::service::{Routes, RoutesBuilder};
 /// it returns `UNIMPLEMENTED`.
 pub fn routes<E>(backend: Backend<E>) -> Routes
 where
-    E: RedisExecutor + Clone + Send + Sync + 'static,
+    E: RedisExecutor + TransactionExecutor + Clone + Send + Sync + 'static,
 {
     let mut builder = RoutesBuilder::default();
     unary::register(&mut builder, &backend);

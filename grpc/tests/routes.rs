@@ -2,21 +2,28 @@
 
 mod common;
 
-use redis_tower_grpc::pb::ExecRequest;
-use redis_tower_grpc::pb::transactions_client::TransactionsClient;
-use tonic::Code;
+use redis_tower_grpc::pb::{GetRequest, GetResponse};
+use tonic::codegen::http::uri::PathAndQuery;
+use tonic::{Code, Request};
+use tonic_prost::ProstCodec;
 
-/// A service defined in the protos but not yet implemented is not registered,
-/// so the server answers for it with `UNIMPLEMENTED`.
+/// A service the router does not hold answers `UNIMPLEMENTED`.
 ///
-/// `Transactions` is milestone M3. When it lands, point this at whichever
-/// service is still unimplemented, or delete the test once none is.
+/// That is also what a caller sees for a service defined in the protos but
+/// not registered by its track's `register` function. Every service of the
+/// slice is implemented now, so the test asks for one that does not exist.
 #[tokio::test]
 async fn a_service_without_an_implementation_is_unimplemented() {
-    let mut client = TransactionsClient::new(common::channel().await);
+    let mut client = tonic::client::Grpc::new(common::channel().await);
+    client.ready().await.unwrap();
 
+    let codec: ProstCodec<GetRequest, GetResponse> = ProstCodec::default();
     let status = client
-        .exec(ExecRequest { commands: vec![] })
+        .unary(
+            Request::new(GetRequest::default()),
+            PathAndQuery::from_static("/redistower.v1.NotAService/Call"),
+            codec,
+        )
         .await
         .unwrap_err();
 
