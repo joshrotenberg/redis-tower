@@ -35,7 +35,7 @@ workspace's gates see it.
 | M5 | Clients: stock Python and Go stubs running the same scenario | Both pass against the sidecar | C | Done, in #777 |
 | M6 | Measure: direct redis-tower against gRPC over TCP, Unix socket and in-process | A table of numbers with the command lines that produced them | D | Done, in #776 |
 | M7 | Stretch: generate protos for one command group and diff against the hand-written ones | Diff reviewed | none | Open |
-| M8 | Stretch: a RESP listener in front of the same stack | A stock Redis client connects through it | none | Open |
+| M8 | Stretch: a RESP listener in front of the same stack | A stock Redis client connects through it | E (lead) | Done, in #778 |
 
 M0, M1, M2 and M5 are the demo. M6 if time allows.
 
@@ -79,9 +79,11 @@ REDIS_URL=redis://127.0.0.1:6379 GRPC_LISTEN=127.0.0.1:50051 \
 cargo run --example stack                 # M4: one layer stack over tcp, unix, duplex and direct
 cargo bench --bench transports            # M6: direct redis-tower against each transport
 clients/run.sh                            # M5: the Python and Go scenario, transcripts diffed
+
+RESP_LISTEN=127.0.0.1:6380 cargo run --bin redis-tower-grpc   # M8: then `redis-cli -p 6380`
 ```
 
-The last three arrive with tracks D and C. `clients/run.sh` needs `python3`
+The last four arrive with tracks D, C and E. `clients/run.sh` needs `python3`
 and `go` and downloads its pinned tools from PyPI and the Go module proxy.
 
 Tests need `redis-server` and `redis-cli` on `PATH`. Set `REDIS_URL` to use an
@@ -158,7 +160,8 @@ handler introduces one.
 ## Integration
 
 The four track branches are verified to merge onto `grpc-spike` in the order
-A, B, C, D. One conflict: track D and the lead both add a `tokio`
+A, B, C, D. Track E (M8) is built on A and adds only new files, one line in
+`src/lib.rs` and one dependency; it has not been trial-merged with B, C and D. One conflict: track D and the lead both add a `tokio`
 dev-dependency in `Cargo.toml`. Keep D's block and give `tokio` the features
 `["io-util", "test-util"]`.
 
