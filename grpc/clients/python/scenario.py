@@ -19,7 +19,6 @@ from google.rpc import error_details_pb2
 from grpc_status import rpc_status
 
 from redistower.v1 import (
-    common_pb2,
     hashes_pb2,
     hashes_pb2_grpc,
     keys_pb2,
