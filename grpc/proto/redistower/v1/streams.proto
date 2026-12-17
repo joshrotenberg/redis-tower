@@ -1,4 +1,4 @@
-// Stream commands. Track B. DRAFT: the track owns this file and may reshape it.
+// Stream commands. Track B.
 syntax = "proto3";
 
 package redistower.v1;
@@ -6,16 +6,34 @@ package redistower.v1;
 service Streams {
   // XADD key * field value [field value ...]
   rpc Xadd(XaddRequest) returns (XaddResponse);
+
   // XREADGROUP as a consumer loop, with XACK sent on the same call.
+  //
+  // The first request message must be `start`; every later one must be
+  // `ack`. The server first redelivers what this consumer was sent before
+  // and never acknowledged (`redelivered = true`), then delivers new
+  // entries as they arrive.
+  //
+  // Nothing is acknowledged implicitly. An entry stays in the group's
+  // pending list until the caller sends an `ack` naming it, and each `ack`
+  // is answered with an `acked` event once Redis has applied it. An entry
+  // that was delivered but not acknowledged when the call ends is
+  // redelivered to the same consumer name on its next call.
+  //
+  // Closing the request stream ends the call normally. Cancelling it has the
+  // same effect on Redis; either way the blocking read is abandoned and the
+  // consumer's connection is closed.
   rpc Xreadgroup(stream XreadgroupRequest) returns (stream XreadgroupResponse);
 }
 
 message XaddRequest {
   bytes key = 1;
+  // At least one field is required.
   repeated StreamField fields = 2;
 }
 
 message XaddResponse {
+  // The ID Redis generated for the entry.
   string id = 1;
 }
 
@@ -33,21 +51,50 @@ message XreadgroupRequest {
 }
 
 message XreadgroupStart {
+  // The consumer group. It must already exist on every stream: a missing
+  // group ends the call with `NOT_FOUND` (reason `NOGROUP`) instead of being
+  // created at a position the caller did not choose.
   bytes group = 1;
+  // This consumer's name. Two calls using one name at the same time share a
+  // pending list and will each see the other's entries as redeliveries.
   bytes consumer = 2;
+  // One or more stream keys, without duplicates.
   repeated bytes streams = 3;
-  // Entries requested per read. The server reads again only when the caller
-  // has taken what was already sent.
+  // Entries requested per read. Absent means 10. The server reads again only
+  // when the transport has accepted everything from the previous read.
   optional uint32 batch_size = 4;
 }
 
 message XreadgroupAck {
+  // One of the streams named in `start`.
   bytes stream = 1;
+  // At least one entry ID.
   repeated string ids = 2;
 }
 
 message XreadgroupResponse {
+  oneof event {
+    XreadgroupDelivery delivery = 1;
+    XreadgroupAcked acked = 2;
+  }
+}
+
+message XreadgroupDelivery {
   StreamEntry entry = 1;
+  // True when the entry comes from this consumer's pending list: it was
+  // delivered on an earlier call and never acknowledged, so the caller may
+  // have processed it already.
+  bool redelivered = 2;
+}
+
+// The answer to one `XreadgroupAck`, sent after Redis has applied it.
+message XreadgroupAcked {
+  bytes stream = 1;
+  // The IDs from the request, in the same order.
+  repeated string ids = 2;
+  // How many of them were pending and are now acknowledged. Lower than the
+  // number of IDs when some were unknown or already acknowledged.
+  uint64 acknowledged = 3;
 }
 
 // Durable: stays pending for the group until acknowledged. Deliberately a
@@ -55,5 +102,7 @@ message XreadgroupResponse {
 message StreamEntry {
   bytes stream = 1;
   string id = 2;
+  // Empty when the entry was deleted (XDEL) while it was pending. The ID is
+  // still valid in an `ack`, which is how it leaves the pending list.
   repeated StreamField fields = 3;
 }

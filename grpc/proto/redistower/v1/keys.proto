@@ -1,11 +1,24 @@
-// Keyspace commands. Track B. DRAFT: the track owns this file and may reshape it.
+// Keyspace commands. Track B.
 syntax = "proto3";
 
 package redistower.v1;
 
 service Keys {
-  // SCAN, with the cursor loop run on the server side of this call. The
-  // stream ends when the scan completes; cancel the call to stop early.
+  // SCAN, with the cursor loop run on the server side of this call.
+  //
+  // The stream ends by itself when the scan completes; cancel the call to
+  // stop early. The next page is fetched from Redis only when the caller has
+  // taken the previous one, so a slow reader slows the scan instead of
+  // buffering the keyspace.
+  //
+  // The caller never sees a cursor. A SCAN cursor is only meaningful to the
+  // node that issued it, and resuming with a stale or foreign one silently
+  // skips keys; keeping it on the server removes that mistake. The price is
+  // that a scan cannot be resumed after the call ends.
+  //
+  // SCAN's own guarantees are unchanged: a key present for the whole scan is
+  // returned at least once, a key may be returned more than once, and a key
+  // added or removed during the scan may or may not appear.
   rpc Scan(ScanRequest) returns (stream ScanResponse);
 }
 
@@ -19,6 +32,6 @@ message ScanRequest {
 }
 
 message ScanResponse {
-  // One page of keys; may be empty. A key can appear in more than one page.
+  // One non-empty page of keys. Pages that matched nothing are not sent.
   repeated bytes keys = 1;
 }
