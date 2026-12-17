@@ -1,0 +1,40 @@
+// Sorted-set commands. Track A.
+syntax = "proto3";
+
+package redistower.v1;
+
+service SortedSets {
+  // ZRANGE key start stop
+  rpc Zrange(ZrangeRequest) returns (ZrangeResponse);
+  // ZRANGE key start stop WITHSCORES
+  //
+  // A separate RPC because WITHSCORES changes the reply shape, and every RPC
+  // here has exactly one reply type.
+  rpc ZrangeWithScores(ZrangeWithScoresRequest) returns (ZrangeWithScoresResponse);
+}
+
+message ZrangeRequest {
+  bytes key = 1;
+  // Zero-based rank. Negative values count from the end.
+  sint64 start = 2;
+  sint64 stop = 3;
+}
+
+message ZrangeResponse {
+  repeated bytes members = 1;
+}
+
+message ZrangeWithScoresRequest {
+  bytes key = 1;
+  sint64 start = 2;
+  sint64 stop = 3;
+}
+
+message ZrangeWithScoresResponse {
+  repeated ScoredMember members = 1;
+}
+
+message ScoredMember {
+  bytes member = 1;
+  double score = 2;
+}

@@ -1,0 +1,34 @@
+# Standalone workspace, like `fuzz/` and `release-tests/`: this spike is not a
+# member of the root workspace, so none of the root gates see it and nothing
+# outside `grpc/` changes.
+[workspace]
+
+[package]
+name = "redis-tower-grpc"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Spike: a typed gRPC face for redis-tower, mountable in any tonic/tower stack"
+
+[dependencies]
+redis-tower = { path = "../crates/redis-tower", default-features = false }
+bytes = "1.9"
+futures = "0.3"
+prost = "0.14"
+prost-types = "0.14"
+tokio = { version = "1.47", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-types = "0.14"
+
+[build-dependencies]
+# Ships a protoc binary so the crate builds without a system
+# protobuf-compiler, the same approach as resp-rs's proto-resp experiment.
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+redis-server-wrapper = "0.4.3"

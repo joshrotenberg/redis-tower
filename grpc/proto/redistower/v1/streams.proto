@@ -1,0 +1,59 @@
+// Stream commands. Track B. DRAFT: the track owns this file and may reshape it.
+syntax = "proto3";
+
+package redistower.v1;
+
+service Streams {
+  // XADD key * field value [field value ...]
+  rpc Xadd(XaddRequest) returns (XaddResponse);
+  // XREADGROUP as a consumer loop, with XACK sent on the same call.
+  rpc Xreadgroup(stream XreadgroupRequest) returns (stream XreadgroupResponse);
+}
+
+message XaddRequest {
+  bytes key = 1;
+  repeated StreamField fields = 2;
+}
+
+message XaddResponse {
+  string id = 1;
+}
+
+message StreamField {
+  bytes field = 1;
+  bytes value = 2;
+}
+
+message XreadgroupRequest {
+  oneof action {
+    // Must be the first message on the call, exactly once.
+    XreadgroupStart start = 1;
+    XreadgroupAck ack = 2;
+  }
+}
+
+message XreadgroupStart {
+  bytes group = 1;
+  bytes consumer = 2;
+  repeated bytes streams = 3;
+  // Entries requested per read. The server reads again only when the caller
+  // has taken what was already sent.
+  optional uint32 batch_size = 4;
+}
+
+message XreadgroupAck {
+  bytes stream = 1;
+  repeated string ids = 2;
+}
+
+message XreadgroupResponse {
+  StreamEntry entry = 1;
+}
+
+// Durable: stays pending for the group until acknowledged. Deliberately a
+// different type from `PubSubMessage`, which is ephemeral.
+message StreamEntry {
+  bytes stream = 1;
+  string id = 2;
+  repeated StreamField fields = 3;
+}

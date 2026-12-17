@@ -1,0 +1,42 @@
+// Transactions. Track A (M3). DRAFT: the track owns this file and may reshape it.
+//
+// Open design point: WATCH only means something when the caller reads between
+// WATCH and EXEC, so it cannot be one unary call. The track chooses between a
+// session stream on a dedicated connection and a compare-and-set request.
+syntax = "proto3";
+
+package redistower.v1;
+
+import "redistower/v1/common.proto";
+import "redistower/v1/strings.proto";
+
+service Transactions {
+  // MULTI, the given commands, EXEC: one atomic batch.
+  rpc Exec(ExecRequest) returns (ExecResponse);
+}
+
+message ExecRequest {
+  repeated Command commands = 1;
+}
+
+// One command of a batch: the request message of the matching unary RPC.
+message Command {
+  oneof command {
+    GetRequest get = 1;
+    SetRequest set = 2;
+  }
+}
+
+message ExecResponse {
+  // One reply per command, in request order.
+  repeated Reply replies = 1;
+}
+
+message Reply {
+  oneof reply {
+    GetResponse get = 1;
+    SetResponse set = 2;
+    // This command failed; the others still ran.
+    ErrorValue error = 15;
+  }
+}

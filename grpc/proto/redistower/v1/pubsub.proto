@@ -1,0 +1,47 @@
+// Pub/Sub. Track B. DRAFT: the track owns this file and may reshape it.
+syntax = "proto3";
+
+package redistower.v1;
+
+service PubSub {
+  // SUBSCRIBE and PSUBSCRIBE. The subscription set is fixed for the call;
+  // cancel the call to unsubscribe.
+  rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
+  // PUBLISH channel message
+  rpc Publish(PublishRequest) returns (PublishResponse);
+}
+
+message SubscribeRequest {
+  repeated bytes channels = 1;
+  repeated bytes patterns = 2;
+}
+
+message SubscribeResponse {
+  oneof event {
+    // Sent once, first, when every subscription is active. A message
+    // published before this point is not delivered.
+    Subscribed subscribed = 1;
+    PubSubMessage message = 2;
+  }
+}
+
+message Subscribed {}
+
+// Ephemeral: delivered at most once and never stored. Deliberately a
+// different type from `StreamEntry`, which is durable.
+message PubSubMessage {
+  bytes channel = 1;
+  bytes payload = 2;
+  // The pattern that matched, for a pattern subscription.
+  optional bytes pattern = 3;
+}
+
+message PublishRequest {
+  bytes channel = 1;
+  bytes payload = 2;
+}
+
+message PublishResponse {
+  // Subscribers that received the message on this node.
+  uint64 receivers = 1;
+}

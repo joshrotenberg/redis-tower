@@ -1,0 +1,24 @@
+// Keyspace commands. Track B. DRAFT: the track owns this file and may reshape it.
+syntax = "proto3";
+
+package redistower.v1;
+
+service Keys {
+  // SCAN, with the cursor loop run on the server side of this call. The
+  // stream ends when the scan completes; cancel the call to stop early.
+  rpc Scan(ScanRequest) returns (stream ScanResponse);
+}
+
+message ScanRequest {
+  // MATCH glob. Absent matches every key.
+  optional bytes pattern = 1;
+  // COUNT: how much work each page does. A hint, not a limit on the result.
+  optional uint64 count_hint = 2;
+  // TYPE filter, such as `string` or `hash`.
+  optional string type_filter = 3;
+}
+
+message ScanResponse {
+  // One page of keys; may be empty. A key can appear in more than one page.
+  repeated bytes keys = 1;
+}
