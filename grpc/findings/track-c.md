@@ -34,7 +34,7 @@ quoted.
 | 16 | No `go_package` in the protos | n/a | 18 `M` flags, or generation fails | Request to the lead |
 | 17 | Package `redistower.v1` | imports cleanly; gen root must be on `sys.path` | fine once mapped; default package name would be `v1` | Worked |
 | 18 | Generated code pins its runtime | version checks at import | none seen | Operational note |
-| 19 | `Transactions.Exec` is in the stubs but not on the server | `UNIMPLEMENTED` | `Unimplemented` | As PLAN.md says |
+| 19 | A service in the stubs but not on the server answers with an empty status | `UNIMPLEMENTED` | `Unimplemented` | As PLAN.md says; no longer reachable once M3 is merged |
 | 20 | Data setup needed `Eval` five times | same | same | Scope note |
 
 ## 1. The contract holds
@@ -444,10 +444,11 @@ protoc: there is no `protoc` in the container. `python -m grpc_tools.protoc`
 First attempt at pinning `protobuf==6.33.2` failed to resolve against
 grpcio-tools 1.86.1, which needs protobuf 7.
 
-## 19. `Transactions.Exec` is generated but not served
+## 19. A service that is generated but not served
 
-Both generators emit a `Transactions` client because the proto is in the
-directory. Calling it:
+Both generators emit a client for every service in the proto directory,
+whether or not the server registers it. Before Track A's M3 was merged in,
+`Transactions.Exec` was such a service:
 
 ```text
 Python probe: UNIMPLEMENTED ''
@@ -457,6 +458,16 @@ Go probe:     Unimplemented ""
 This is what PLAN.md says should happen for an unregistered service. The
 message is empty and there is no `ErrorInfo`, so a caller cannot tell "not
 built yet" from "wrong server".
+
+With M3 merged, the same Python probe reaches the handler:
+
+```text
+INVALID_ARGUMENT 'commands must not be empty'   ErrorInfo: reason NO_COMMANDS, domain redis-tower
+```
+
+So no service in the current tree shows the empty status. It applies to
+the next proto that lands before its implementation. The Go probe was not
+repeated on the merged tree.
 
 ## 20. Setting up data needed `Eval`
 
@@ -473,7 +484,7 @@ the scenario's `Eval` calls are setup or checks (`DEL`, `PTTL`, `HSET`,
 |---|---|
 | `proto/redistower/v1/*.proto` | Add `option go_package` (entry 16). |
 | `PLAN.md` | Mark M5 done. Consider a convention note: match on `ErrorInfo.reason`, not on status code names, because the names differ by runtime (entry 10). |
-| `src/` (tonic fallback) | Optional: an `ErrorInfo` on `UNIMPLEMENTED` for services that are defined but not registered (entry 19). |
+| `src/` (tonic fallback) | Optional, and not needed by any service in the current tree: an `ErrorInfo` on `UNIMPLEMENTED` for services that are defined but not registered (entry 19). |
 
 ## Not done
 
