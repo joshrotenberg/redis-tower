@@ -1,0 +1,36 @@
+00 reset kind=integer
+01 set key="m5:str" applied=true
+02 get present value="hello"
+03 get absent value=<absent>
+04 get empty value=""
+05 get binary value="\x00\xff\"hi\\\x0a"
+06 set if_absent applied=false value="hello"
+07 set ttl applied=true ttl_in_range=integer:1
+08 mget "hello" <absent> "temp"
+09 hgetall "a"="1" "b"="2" "c"=""
+10 zrange "one" "two" "three"
+11 zrange_with_scores "two":2.250 "three":3.000
+12 eval nested array[integer:1, data:"two", array[integer:-3, data:"four", double:2.500], map{data:"k" => data:"v"}, boolean:true, status:"FINE"]
+13 wrongtype code=FAILED_PRECONDITION(9) domain=redis reason=WRONGTYPE message="WRONGTYPE Operation against a key holding the wrong kind of value"
+14 deadline unary code=DEADLINE_EXCEEDED(4)
+14 get after deadline value="hello"
+15 deadline stream subscribed code=DEADLINE_EXCEEDED(4)
+16 scan "m5:bin" "m5:empty" "m5:hash" "m5:str" "m5:ttl" "m5:zset"
+17 scan type_filter "m5:hash"
+18 subscribe event=subscribed
+19 publish receivers=2
+20 message channel="m5:chan" payload="ping" pattern="m5:ch*"
+20 message channel="m5:chan" payload="ping" pattern=<absent>
+21 cancel code=CANCELLED(1)
+22 publish after cancel receivers=0
+23 xadd group=status:"OK" entries=2
+24 xreadgroup delivery stream="m5:stream" id=id1 "n"="1" redelivered=false
+24 xreadgroup delivery stream="m5:stream" id=id2 "n"="2" redelivered=false
+25 xreadgroup acked stream="m5:stream" ids=id1 acknowledged=1
+26 xreadgroup close code=OK(0)
+27 xreadgroup redelivery stream="m5:stream" id=id2 "n"="2" redelivered=true
+28 xreadgroup acked stream="m5:stream" ids=id2 acknowledged=1
+28 xreadgroup acked again stream="m5:stream" ids=id2 acknowledged=0
+29 xreadgroup close code=OK(0)
+30 xreadgroup nogroup code=NOT_FOUND(5) domain=redis reason=NOGROUP message="NOGROUP No such key 'm5:stream' or consumer group 'm5-nogroup' in XREADGROUP with GROUP option"
+31 done ok
