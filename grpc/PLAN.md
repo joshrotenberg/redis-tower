@@ -31,11 +31,11 @@ workspace's gates see it.
 | M1 | Unary: `Set`, `Mget`, `Hgetall`, `Zrange`, `ZrangeWithScores`, `Eval`; an end-to-end deadline test | Tests pass, including a wrong-type error and an exceeded deadline | A | Done, in #775 |
 | M2 | Streams: `Scan`, `Subscribe`, `Xreadgroup` with acks | Cancelling a client stream unsubscribes; the pending count returns to zero after acks | B | Done, in #774 |
 | M3 | Sessions: MULTI/EXEC batch, and a decision on WATCH | A conflicting write aborts the transaction and the caller sees `ABORTED` | A | Done, in #775 |
-| M4 | Stack demo: mounted beside a toy service under a stock tower layer; Unix socket listener; in-process transport | The example runs | D | In progress |
-| M5 | Clients: stock Python and Go stubs running the same scenario | Both pass against the sidecar | C | In progress |
-| M6 | Measure: direct redis-tower against gRPC over TCP, Unix socket and in-process | A table of numbers with the command lines that produced them | D | In progress |
-| M7 | Stretch: generate protos for one command group and diff against the hand-written ones | Diff reviewed | none | Open |
-| M8 | Stretch: a RESP listener in front of the same stack | A stock Redis client connects through it | none | Open |
+| M4 | Stack demo: mounted beside a toy service under a stock tower layer; Unix socket listener; in-process transport | The example runs | D | Done, in #776 |
+| M5 | Clients: stock Python and Go stubs running the same scenario | Both pass against the sidecar | C | Done, in #777 |
+| M6 | Measure: direct redis-tower against gRPC over TCP, Unix socket and in-process | A table of numbers with the command lines that produced them | D | Done, in #776 |
+| M7 | Stretch: generate protos for one command group and diff against the hand-written ones | Diff reviewed | F (lead) | Done, in #779 |
+| M8 | Stretch: a RESP listener in front of the same stack | A stock Redis client connects through it | E (lead) | Done, in #778 |
 
 M0, M1, M2 and M5 are the demo. M6 if time allows.
 
@@ -75,7 +75,18 @@ cargo clippy --all-targets -- -D warnings
 
 REDIS_URL=redis://127.0.0.1:6379 GRPC_LISTEN=127.0.0.1:50051 \
     cargo run --bin redis-tower-grpc      # the sidecar
+
+cargo run --example stack                 # M4: one layer stack over tcp, unix, duplex and direct
+cargo bench --bench transports            # M6: direct redis-tower against each transport
+clients/run.sh                            # M5: the Python and Go scenario, transcripts diffed
+
+RESP_LISTEN=127.0.0.1:6380 cargo run --bin redis-tower-grpc   # M8: then `redis-cli -p 6380`
+
+redis-cli --json COMMAND DOCS | tools/protogen.py --stats     # M7: or a group name, for its proto
 ```
+
+The last five arrive with tracks D, C, E and F. `clients/run.sh` needs `python3`
+and `go` and downloads its pinned tools from PyPI and the Go module proxy.
 
 Tests need `redis-server` and `redis-cli` on `PATH`. Set `REDIS_URL` to use an
 existing server instead. The test server is left running between test
@@ -120,7 +131,7 @@ tests behave.
 | Durations | `google.protobuf.Duration`, not a number with a unit in the field name. |
 | Field names | Not a keyword in a common target language: `pattern`, not `match`; `type_filter`, not `type`. |
 | Dynamic replies | `Value`, only when the shape cannot be fixed statically. |
-| Errors | A gRPC status code plus a `google.rpc.ErrorInfo` detail, on every status. `domain` is `redis` when the server raised it and `reason` is the error's first word: the table is in `src/error.rs`. `domain` is `redis-tower` for a condition raised on this side: build it with `adapter_status` and list the reason below. |
+| Errors | Callers match on `ErrorInfo.reason`, not on the name of the status code, which each gRPC runtime spells its own way (`findings/track-c.md`). A gRPC status code plus a `google.rpc.ErrorInfo` detail, on every status. `domain` is `redis` when the server raised it and `reason` is the error's first word: the table is in `src/error.rs`. `domain` is `redis-tower` for a condition raised on this side: build it with `adapter_status` and list the reason below. |
 | Handlers | A unary RPC is an `impl Rpc` on its request message: `command()` validates and builds the redis-tower command, `response()` shapes its reply. The handler is `unary::run`. `Transactions.Exec` queues the same pair, so add a command to `ExecCommand` and `ExecReply` when it should be usable in a batch. |
 | Deadlines | Read `grpc-timeout` through `Call::of`. One command runs through `Backend::run`, which carries the deadline to redis-tower. Work that is more than one command (a transaction, opening a stream) runs inside `Call::within`. |
 | Dedicated connections | State Redis keeps per connection (subscriptions, a blocking read, a WATCH window) lives on a connection from `Backend::connection`, owned by the call and dropped when the call ends. |
@@ -147,6 +158,23 @@ handler introduces one.
 | `CONDITION_FAILED` | `ABORTED` | Track A: an `Exec` condition does not hold. `metadata["condition"]` is its index when known |
 | `SLOW_SUBSCRIBER` | `RESOURCE_EXHAUSTED` | Track B: a subscriber fell further behind than its buffer |
 | `NO_SUBSCRIPTIONS`, `START_REQUIRED`, `ACK_REQUIRED`, `UNKNOWN_STREAM`, `INVALID_START`, `NO_IDS`, `NO_FIELDS` | `INVALID_ARGUMENT` | Track B: a streaming request this side refuses before asking Redis; see `src/streams/` |
+
+## Integration
+
+All six track branches are verified to merge onto `grpc-spike` in the order
+A, B, C, D, E, F. C and D show as conflicting until A and B are merged,
+because each carries earlier copies of those tracks.
+
+The merged tree passes `cargo fmt --check`, `cargo clippy --all-targets -- -D
+warnings`, `cargo test` (93 tests) and `clients/run.sh` (36 identical lines
+from Python and Go). Nothing outside `grpc/` changes.
+
+Two conflicts, both on the `tokio` dev-dependency in `Cargo.toml`:
+
+| Merging | Resolution |
+|---|---|
+| D | Keep D's block; give `tokio` the features `["io-util", "test-util"]` |
+| E | Keep the block from D; give `tokio` the features `["io-util", "process", "test-util"]` |
 
 ## Decisions
 
