@@ -161,20 +161,20 @@ handler introduces one.
 
 ## Integration
 
-All six track branches are verified to merge onto `grpc-spike` in the order
-A, B, C, D, E, F. C and D show as conflicting until A and B are merged,
-because each carries earlier copies of those tracks.
+All six track branches are merged into `grpc-spike`, as merge commits in the
+order A, B, C, D, E, F (#775, #774, #777, #776, #778, #779).
 
 The merged tree passes `cargo fmt --check`, `cargo clippy --all-targets -- -D
 warnings`, `cargo test` (93 tests) and `clients/run.sh` (36 identical lines
 from Python and Go). Nothing outside `grpc/` changes.
 
-Two conflicts, both on the `tokio` dev-dependency in `Cargo.toml`:
+Two conflicts were resolved in the merge commits, both on the `tokio`
+dev-dependency in `Cargo.toml`:
 
 | Merging | Resolution |
 |---|---|
-| D | Keep D's block; give `tokio` the features `["io-util", "test-util"]` |
-| E | Keep the block from D; give `tokio` the features `["io-util", "process", "test-util"]` |
+| D | Kept D's block; gave `tokio` the features `["io-util", "test-util"]` |
+| E | Kept the block from D; gave `tokio` the features `["io-util", "process", "test-util"]` |
 
 ## Decisions
 

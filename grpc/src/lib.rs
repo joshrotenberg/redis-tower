@@ -40,6 +40,7 @@ pub mod pb {
 mod backend;
 mod call;
 mod error;
+pub mod resp;
 pub mod session;
 pub mod streams;
 pub mod unary;
