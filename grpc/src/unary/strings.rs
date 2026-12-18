@@ -1,15 +1,16 @@
 //! `redistower.v1.Strings`.
 
 use redis_tower::RedisExecutor;
-use redis_tower::commands::{Get, MGet, Set};
+use redis_tower::commands::{Get, MGet, Set, SetWithOutcome};
 use tonic::{Request, Response, Status};
 
+use crate::Backend;
 use crate::pb::strings_server::Strings;
 use crate::pb::{
     GetRequest, GetResponse, MgetRequest, MgetResponse, OptionalBytes, SetCondition, SetRequest,
     SetResponse,
 };
-use crate::{Backend, Call};
+use crate::unary::{Reply, Rpc, invalid, run};
 
 /// The `redistower.v1.Strings` service over any redis-tower executor.
 #[derive(Clone)]
@@ -30,55 +31,80 @@ where
     E: RedisExecutor + Clone + Send + Sync + 'static,
 {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<GetResponse>, Status> {
-        let call = Call::of(&request)?;
-        let GetRequest { key } = request.into_inner();
-        let value = self.backend.run(call, Get::new(key)).await?;
-        Ok(Response::new(GetResponse { value }))
+        run(&self.backend, request).await
     }
 
     async fn set(&self, request: Request<SetRequest>) -> Result<Response<SetResponse>, Status> {
-        let call = Call::of(&request)?;
-        let SetRequest {
-            key,
-            value,
-            ttl,
-            condition,
-        } = request.into_inner();
-
-        let mut command = Set::new(key, value);
-        if let Some(ttl) = ttl {
-            command = command.px(ttl_millis(ttl)?);
-        }
-        command = match SetCondition::try_from(condition) {
-            Ok(SetCondition::Unspecified) => command,
-            Ok(SetCondition::IfAbsent) => command.nx(),
-            Ok(SetCondition::IfExists) => command.xx(),
-            Err(_) => return Err(Status::invalid_argument("unknown SetCondition value")),
-        };
-
-        // `with_outcome` is redis-tower's unambiguous form: a plain `Set`
-        // reports an unmet condition and an ordinary write the same way.
-        let outcome = self.backend.run(call, command.with_outcome()).await?;
-        Ok(Response::new(SetResponse {
-            applied: outcome.is_applied(),
-        }))
+        run(&self.backend, request).await
     }
 
     async fn mget(&self, request: Request<MgetRequest>) -> Result<Response<MgetResponse>, Status> {
-        let call = Call::of(&request)?;
-        let MgetRequest { keys } = request.into_inner();
+        run(&self.backend, request).await
+    }
+}
+
+impl Rpc for GetRequest {
+    type Command = Get;
+    type Response = GetResponse;
+
+    fn command(self) -> Result<Get, Status> {
+        Ok(Get::new(self.key))
+    }
+
+    fn response(value: Reply<Self>) -> Result<GetResponse, Status> {
+        Ok(GetResponse { value })
+    }
+}
+
+impl Rpc for SetRequest {
+    // `SetWithOutcome` is redis-tower's unambiguous form: a plain `Set`
+    // reports an unmet condition and an ordinary write the same way.
+    type Command = SetWithOutcome;
+    type Response = SetResponse;
+
+    fn command(self) -> Result<SetWithOutcome, Status> {
+        let mut command = Set::new(self.key, self.value);
+        if let Some(ttl) = self.ttl {
+            command = command.px(ttl_millis(ttl)?);
+        }
+        command = match SetCondition::try_from(self.condition) {
+            Ok(SetCondition::Unspecified) => command,
+            Ok(SetCondition::IfAbsent) => command.nx(),
+            Ok(SetCondition::IfExists) => command.xx(),
+            Err(_) => {
+                return Err(invalid("UNKNOWN_ENUM_VALUE", "unknown SetCondition value"));
+            }
+        };
+        Ok(command.with_outcome())
+    }
+
+    fn response(outcome: Reply<Self>) -> Result<SetResponse, Status> {
+        Ok(SetResponse {
+            applied: outcome.is_applied(),
+        })
+    }
+}
+
+impl Rpc for MgetRequest {
+    type Command = MGet;
+    type Response = MgetResponse;
+
+    fn command(self) -> Result<MGet, Status> {
         // Redis answers an empty MGET with a generic `ERR` about arity.
         // Rejecting it here gives the caller a specific status code instead.
-        if keys.is_empty() {
-            return Err(Status::invalid_argument("keys must not be empty"));
+        if self.keys.is_empty() {
+            return Err(invalid("NO_KEYS", "keys must not be empty"));
         }
-        let values = self.backend.run(call, MGet::new(keys)).await?;
-        Ok(Response::new(MgetResponse {
+        Ok(MGet::new(self.keys))
+    }
+
+    fn response(values: Reply<Self>) -> Result<MgetResponse, Status> {
+        Ok(MgetResponse {
             values: values
                 .into_iter()
                 .map(|value| OptionalBytes { value })
                 .collect(),
-        }))
+        })
     }
 }
 
@@ -89,7 +115,7 @@ where
 /// Redis rejects a non-positive expiry too, but under a generic `ERR`.
 fn ttl_millis(ttl: prost_types::Duration) -> Result<u64, Status> {
     const NANOS_PER_MILLI: i64 = 1_000_000;
-    let invalid = || Status::invalid_argument("ttl must be a positive duration");
+    let invalid = || invalid("INVALID_TTL", "ttl must be a positive duration");
 
     // A normalized Duration has nanos within one second and of the same sign
     // as seconds; anything else is rejected instead of guessed at.

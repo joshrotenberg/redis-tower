@@ -32,3 +32,5 @@ tonic-prost-build = "0.14"
 
 [dev-dependencies]
 redis-server-wrapper = "0.4.3"
+# A paused clock for the deadline unit tests.
+tokio = { version = "1.47", features = ["test-util"] }

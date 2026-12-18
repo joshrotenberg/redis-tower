@@ -6,7 +6,8 @@ use tonic::{Request, Response, Status};
 
 use crate::pb::scripting_server::Scripting;
 use crate::pb::{EvalRequest, EvalResponse};
-use crate::{Backend, Call, value_from_frame};
+use crate::unary::{Reply, Rpc, run};
+use crate::{Backend, value_from_frame};
 
 /// The `redistower.v1.Scripting` service over any redis-tower executor.
 #[derive(Clone)]
@@ -27,20 +28,30 @@ where
     E: RedisExecutor + Clone + Send + Sync + 'static,
 {
     async fn eval(&self, request: Request<EvalRequest>) -> Result<Response<EvalResponse>, Status> {
-        let call = Call::of(&request)?;
-        let EvalRequest { script, keys, args } = request.into_inner();
-        let mut command = Eval::new(script);
-        for key in keys {
+        run(&self.backend, request).await
+    }
+}
+
+impl Rpc for EvalRequest {
+    type Command = Eval;
+    type Response = EvalResponse;
+
+    fn command(self) -> Result<Eval, Status> {
+        let mut command = Eval::new(self.script);
+        for key in self.keys {
             command = command.key(key);
         }
-        for arg in args {
+        for arg in self.args {
             command = command.arg(arg);
         }
-        // A script can return anything, so this is the one unary reply that
-        // stays dynamic.
-        let frame = self.backend.run(call, command).await?;
-        Ok(Response::new(EvalResponse {
+        Ok(command)
+    }
+
+    // A script can return anything, so this is the one unary reply that
+    // stays dynamic.
+    fn response(frame: Reply<Self>) -> Result<EvalResponse, Status> {
+        Ok(EvalResponse {
             result: Some(value_from_frame(frame)?),
-        }))
+        })
     }
 }
