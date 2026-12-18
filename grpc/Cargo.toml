@@ -37,7 +37,9 @@ http = "1"
 http-body = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 pin-project-lite = "0.2"
-tokio = { version = "1.47", features = ["io-util"] }
+# `io-util` for the in-memory pipe; `test-util` is the lead's, a paused clock
+# for the deadline unit tests.
+tokio = { version = "1.47", features = ["io-util", "test-util"] }
 tower = { version = "0.5", features = ["limit", "timeout", "util"] }
 
 # `test = true` makes `cargo test` build the example with the test harness and

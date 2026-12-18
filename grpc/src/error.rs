@@ -43,6 +43,17 @@ pub fn to_status(error: RedisError) -> Status {
     Status::with_error_details(code, message, details)
 }
 
+/// A status for a condition raised on this side of Redis.
+///
+/// It has the same `ErrorInfo` shape as [`to_status`] gives a redis-tower
+/// error, with [`DOMAIN_ADAPTER`] as the domain, so a caller branches on
+/// `reason` the same way for both. Reasons are `UPPER_SNAKE_CASE`; the ones
+/// in use are listed in `PLAN.md`.
+pub fn adapter_status(code: Code, reason: &str, message: impl Into<String>) -> Status {
+    let details = ErrorDetails::with_error_info(reason, DOMAIN_ADAPTER, HashMap::new());
+    Status::with_error_details(code, message, details)
+}
+
 /// The status code for a server error, chosen by its leading word.
 ///
 /// `ERR` is Redis's catch-all: syntax errors, wrong arity and bad integers all
@@ -50,7 +61,10 @@ pub fn to_status(error: RedisError) -> Status {
 /// `UNKNOWN` instead of a code guessed from the text.
 fn code_for_prefix(prefix: &str) -> Code {
     match prefix {
-        "WRONGTYPE" | "MISCONF" | "NOREPLICAS" | "NOTBUSY" | "UNKILLABLE" => {
+        // `EXECABORT` is here and not under `ABORTED`: Redis refused a
+        // command while queueing it, which reading again will not fix.
+        // `ABORTED` is kept for a condition the caller can retry past.
+        "WRONGTYPE" | "MISCONF" | "NOREPLICAS" | "NOTBUSY" | "UNKILLABLE" | "EXECABORT" => {
             Code::FailedPrecondition
         }
         "NOAUTH" | "WRONGPASS" => Code::Unauthenticated,
@@ -59,7 +73,6 @@ fn code_for_prefix(prefix: &str) -> Code {
         "BUSYGROUP" => Code::AlreadyExists,
         "OOM" => Code::ResourceExhausted,
         "CROSSSLOT" => Code::InvalidArgument,
-        "EXECABORT" => Code::Aborted,
         // Conditions that clear on their own or after a topology refresh.
         "BUSY" | "LOADING" | "TRYAGAIN" | "CLUSTERDOWN" | "MASTERDOWN" | "READONLY" | "MOVED"
         | "ASK" => Code::Unavailable,
@@ -104,6 +117,16 @@ mod tests {
     }
 
     #[test]
+    fn adapter_status_uses_the_adapter_domain() {
+        let status = adapter_status(Code::ResourceExhausted, "SLOW_SUBSCRIBER", "too slow");
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), "too slow");
+        let info = error_info(&status);
+        assert_eq!(info.domain, DOMAIN_ADAPTER);
+        assert_eq!(info.reason, "SLOW_SUBSCRIBER");
+    }
+
+    #[test]
     fn server_error_keeps_its_prefix_and_text() {
         let status = to_status(RedisError::Redis(
             "WRONGTYPE Operation against a key holding the wrong kind of value".into(),
@@ -116,6 +139,15 @@ mod tests {
         let info = error_info(&status);
         assert_eq!(info.domain, DOMAIN_REDIS);
         assert_eq!(info.reason, "WRONGTYPE");
+    }
+
+    #[test]
+    fn a_discarded_transaction_is_not_aborted() {
+        let status = to_status(RedisError::Redis(
+            "EXECABORT Transaction discarded because of previous errors.".into(),
+        ));
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(error_info(&status).reason, "EXECABORT");
     }
 
     #[test]
