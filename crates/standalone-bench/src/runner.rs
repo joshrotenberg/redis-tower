@@ -132,7 +132,12 @@ pub async fn run(client: Client, cfg: BenchConfig) -> Result<BenchReport, String
     let batches = Arc::new(AtomicU64::new(0));
     let errors = Arc::new(AtomicU64::new(0));
 
-    let warmup_deadline = Instant::now() + cfg.warmup;
+    let warmup_deadline = Instant::now()
+        .checked_add(cfg.warmup)
+        .ok_or("benchmark warmup exceeds the clock range")?;
+    let stop_at = warmup_deadline
+        .checked_add(cfg.duration)
+        .ok_or("benchmark duration exceeds the clock range")?;
     let handles = client.spawn_workers(
         cfg.concurrency,
         cfg.workload,
@@ -144,14 +149,7 @@ pub async fn run(client: Client, cfg: BenchConfig) -> Result<BenchReport, String
         warmup_deadline,
     );
 
-    // Discard the warmup window, then time only the measured window.
-    tokio::time::sleep(cfg.warmup).await;
-    let measure_start = Instant::now();
-    tokio::time::sleep(cfg.duration).await;
-    stop.store(true, Ordering::Relaxed);
-
-    let merged = join_workers(handles).await?;
-    let wall = measure_start.elapsed().as_secs_f64();
+    let (merged, wall) = finish_window(handles, &stop, warmup_deadline, stop_at).await?;
     let total_batches = batches.load(Ordering::Relaxed);
     let commands_per_batch = cfg.workload.commands_per_batch(cfg.pipeline_commands);
     let total_commands = total_batches.saturating_mul(commands_per_batch as u64);
@@ -175,6 +173,20 @@ pub async fn run(client: Client, cfg: BenchConfig) -> Result<BenchReport, String
         p999_us: merged.value_at_quantile(0.999) as f64,
         max_us: merged.max() as f64,
     })
+}
+
+async fn finish_window(
+    handles: Vec<WorkerHandle>,
+    stop: &AtomicBool,
+    warmup_deadline: Instant,
+    stop_at: Instant,
+) -> Result<(Histogram<u64>, f64), String> {
+    // Workers count from warmup_deadline even if spawning them ran late.
+    // Use that same origin through the last in-flight completion.
+    tokio::time::sleep_until(stop_at.into()).await;
+    stop.store(true, Ordering::Relaxed);
+    let merged = join_workers(handles).await?;
+    Ok((merged, warmup_deadline.elapsed().as_secs_f64()))
 }
 
 async fn join_workers(handles: Vec<WorkerHandle>) -> WorkerResult {
@@ -371,6 +383,34 @@ mod tests {
     fn pipeline_reports_batches_and_commands_separately() {
         assert_eq!(Workload::Pipeline.commands_per_batch(100), 100);
         assert_eq!(Workload::Get.commands_per_batch(100), 1);
+    }
+
+    #[tokio::test]
+    async fn elapsed_covers_worker_startup_overrun_and_drain() {
+        // Simulate a late return from spawn_workers with the stop time already past.
+        let stop_at = Instant::now();
+        let start = stop_at - Duration::from_secs(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            while !worker_stop.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+            let mut histogram = new_histogram();
+            record_latency(&mut histogram, Duration::from_micros(10));
+            sent.send(start.elapsed()).unwrap();
+            Ok(histogram)
+        });
+        let (histogram, wall) = tokio::time::timeout(
+            Duration::from_secs(5),
+            finish_window(vec![WorkerHandle::Async(worker)], &stop, start, stop_at),
+        )
+        .await
+        .expect("runner did not stop and drain the worker")
+        .unwrap();
+        assert_eq!(histogram.len(), 1);
+        assert!(wall >= received.await.unwrap().as_secs_f64());
     }
 
     #[tokio::test]

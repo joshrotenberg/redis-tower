@@ -47,6 +47,13 @@ cargo run -p cluster-bench --release -- \
   --json
 ```
 
+Throughput counts successful completions from the warmup deadline onward.
+The timer starts at that same deadline, even if worker setup is still in
+progress. With zero warmup, setup time is included. The runner signals stop
+at the scheduled end and includes in-flight completions and drain time in
+the result. Older runs could count work before the timer started, inflating
+the reported rate.
+
 JSON output contains one object per cell with the payload size, successful
 command count, error count, commands/s mean and standard deviation, and HDR
 p50/p90/p99/p999/max latency. Every successful GET must match the exact fixture
