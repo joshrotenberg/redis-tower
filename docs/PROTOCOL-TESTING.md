@@ -29,6 +29,13 @@ are application-built. In particular, the re-exported enum can serialize
 attributes and streamed variants that this decoder rejects. Do not infer
 receive support from the variants exposed by `resp-rs`.
 
+The [bounded RESP3 proposal](https://github.com/joshrotenberg/redis-tower/blob/main/doc/adr/0001-bound-resp3-replies-before-discarding-metadata-or-assembling-streams.md)
+records the parser audit and the proposed metadata policy. Current clients
+reject attributes even when they precede a push or a command error.
+`frame_boundaries` varies input partitions after a valid push, and
+`protocol_boundaries` checks that a pipeline cannot reuse the rejected
+connection or convert metadata into a command result.
+
 ## Allocation and ownership
 
 The codec preflights the first reply without materializing a frame. Once that

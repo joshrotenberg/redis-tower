@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - redact the `AUTH`/`AUTH2` password in `Migrate`'s `Debug` output
+- report `is_blocking() == true` for `Wait` and `WaitAof`: both hold the
+  connection until replicas (or the AOF) acknowledge or the timeout ends, and
+  a zero timeout that cannot be met never returns
 - accept RESP3 `inf`, `-inf`, and `nan` doubles, which the codec decodes to
   `Frame::SpecialFloat`, in every typed double reply: `ZSCORE`, `ZMSCORE`,
   `ZINCRBY`, `ZADD ... INCR`, every `*WithScores` read, `ZPOPMIN`/`ZPOPMAX`,

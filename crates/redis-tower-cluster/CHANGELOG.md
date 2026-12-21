@@ -11,12 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - connection-setup/client-name builder policies replayed on discovery, masters,
   replicas, redirected/topology-created nodes, dedicated sockets, and replacements
+- `MultiplexedClusterClient::shutdown_handle()` returning a cloneable
+  `ClusterShutdownHandle` with `shutdown()`, `shutdown_timeout(grace)`, and
+  `abort()`. Unlike `shutdown(self)`, which acts only on the final clone, it
+  stops admission across every clone, keeps topology refreshes from installing
+  new node services, and joins every per-node worker, so a host whose router
+  holds clones can still tear the client down deterministically
+  (redis-developer/redis-database-mcp-rs#125). Workers a topology refresh
+  builds are registered as they are created. Aborting cancels background and
+  explicit refreshes and prevents late handshakes from starting more workers
 - `MultiplexedClusterClientBuilder::pubsub_reconnect_config`, the retry policy
   for re-establishing dedicated Pub/Sub sessions. It defaults to the node
-  reconnect backoff and connect timeout with no retry limit
+  reconnect backoff and connect timeout with no retry limit for transient
+  failures. Permanent authentication or subscription refusals surface immediately
 
 ### Changed
 
+- a per-node worker fails queued and new commands with `ConnectionClosed`
+  after its first failed reconnect attempt instead of holding them until its
+  reconnect budget runs out, so the topology refresh that heals a dead node
+  starts sooner
+- reject node-scoped commands in `ClusterConnection`'s single-socket Tower
+  service before sending anything. Use `execute` for fan-out. Before any
+  slots are assigned, both clients use the seed for these commands.
 - run node-scoped keyless commands on every node of their scope with combined
   replies in both clients, instead of on the single keyless default master
   where they returned a normal-looking but partial reply (redis-rs #2474):
@@ -33,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- reject blocking commands and other commands that break a shared per-node
+  connection (subscriptions, `MONITOR`, `RESET`, `HELLO`, `QUIT`, `CLIENT
+  REPLY`, stand-alone `MULTI`/`EXEC`/`WATCH`) in `MultiplexedClusterClient`
+  before dispatch. Pipelines validate every node batch before sending any
+  writes, including those routed to a different node
 - stop routing replica reads to a promoted node after `MOVED` and recover
   replica routing on other slots once discovery confirms the promotion
 - report confirmed text shard subscriptions after a failed resubscribe

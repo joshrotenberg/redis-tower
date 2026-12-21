@@ -151,8 +151,15 @@ cells, and 18 master/strict-replica GET cells, with three raw samples per cell.
 Missing, extra or duplicate cells, incorrect client identities, nonzero errors,
 missing samples and inconsistent counts, rates or latency summaries fail the job.
 The validator reuses the publication accounting and measured-window checks;
-it does not seal the archive or validate complete host/configuration provenance.
-Artifacts remain available on failure for investigation.
+it writes `weekly-manifest.json` only after both the inventory and the measurements
+pass. The manifest records the package, source commit, byte counts and SHA-256
+digests for every expected file, including logs and Cluster replica results.
+A failed job still uploads available diagnostics. An archive without a valid
+manifest cannot establish that the weekly evidence is complete.
+
+The manifest detects accidental changes to the retained files. It cannot
+authenticate their origin or establish a controlled publication environment.
+Keep the publication protocol and its host checks for that purpose.
 
 Recheck an extracted weekly comparison artifact from the source checkout named
 in its `source-sha.txt`:
@@ -160,8 +167,13 @@ in its `source-sha.txt`:
 ```bash
 python3 scripts/benchmarks/validate_weekly_results.py \
   --recorded-config --result-dir /absolute/path/to/extracted-artifact \
-  --package standalone-bench
+  --package standalone-bench --verify-manifest
 ```
+
+Use `--package cluster-bench` for the Cluster archive. Verification requires
+the exact file set and byte contents, rejects symlinks, and reruns matrix
+and sample validation. Omit `--verify-manifest` for historical archives
+with a recorded configuration but no manifest.
 
 Recorded mode rejects missing/unsupported configuration, non-canonical numeric
 settings, policy drift and mixed explicit override flags. Fixed policies are
@@ -191,11 +203,35 @@ it refuses to overwrite an existing record. The caller must pass those same
 settings to the benchmark binary. The weekly workflow does this using shared
 environment inputs, and runs `--recorded-config` validation after measurement.
 
-These are short hosted-runner saturation measurements, not fixed-load latency
-tests, verified manifests, complete host/configuration provenance or the sealed
-dedicated-host publication evidence described below. They do not establish an
-absolute performance guarantee or universal client ranking. Full inventory
-sealing and dedicated-host/fault/publication work remain separate follow-ups.
+The manifest verifies the retained files and their internal consistency.
+These short hosted-runner saturation measurements leave fixed-load latency,
+full machine and Redis configuration, and dedicated-host publication runs
+for separate work. Use them to check the benchmark harness and compare runs
+under the recorded settings.
+
+### Weekly resource probes
+
+The separate `resource-footprint-<run-id>` artifact records the expected
+`RESOURCE_*` counts, rates, durations, worker count and payload size before
+running the five probes and three build subjects. The workflow copies the
+lockfile before the first build and uses `--locked` throughout. It retains
+the source revision, toolchain and Redis versions alongside the reports.
+
+To recheck an extracted artifact from the recorded checkout, install `jq`
+and run the same validator used in CI.
+
+```sh
+python3 scripts/benchmarks/validate_resource_results.py \
+  --result-dir /path/to/resource-results --verify-manifest
+```
+
+The validator checks the exact inventory and file digests, the existing
+probe and build contracts, each client's profile and settings, matched
+socket policies, and clean build provenance. Failed jobs can upload partial
+files for diagnosis. Only a successful validation writes `weekly-manifest.json`.
+These probes measure CPU, peak RSS and completions at a configured target
+rate with one in-flight operation per socket. They provide no open-loop
+latency distribution. See the [probe methodology](../../crates/resource-bench/README.md).
 
 ### Sealed publication artifacts
 

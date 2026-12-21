@@ -3,7 +3,7 @@
 //! Every node answers `CLUSTER SLOTS` from one shared [`Cluster`] state, so a
 //! test can flip ownership (a failover, a migration) between commands without
 //! running a real cluster. A per-test [`Handler`] overrides individual replies;
-//! anything it declines gets the default handling in [`fake_node_at`].
+//! anything it declines gets the default handling in [`fake_node_on`].
 
 #![allow(dead_code)]
 
@@ -78,7 +78,10 @@ pub struct FakeNode {
     pub accepted: Arc<AtomicUsize>,
     /// Every command received, as upper-cased `argv[0]`.
     pub commands: Arc<Mutex<Vec<String>>>,
-    kill: tokio::sync::watch::Sender<u64>,
+    /// Any change closes existing streams. While true, close new streams
+    /// before reading even the first handshake command.
+    offline: tokio::sync::watch::Sender<bool>,
+    rejected: Arc<tokio::sync::Semaphore>,
     pushes: tokio::sync::broadcast::Sender<Frame>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -86,7 +89,23 @@ pub struct FakeNode {
 impl FakeNode {
     /// Close every currently open client connection (FIN).
     pub fn kill_connections(&self) {
-        self.kill.send_modify(|generation| *generation += 1);
+        self.offline.send_modify(|_| {});
+    }
+
+    /// Simulate a restart without giving another fixture a chance to take
+    /// this port. Wait for the expected failed handshakes even on a slow host.
+    pub async fn restart_after(&self, downtime: Duration, min_rejections: u32) {
+        self.offline.send_replace(true);
+        tokio::time::sleep(downtime).await;
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            self.rejected.acquire_many(min_rejections),
+        )
+        .await
+        .expect("too few reconnect attempts during restart")
+        .unwrap()
+        .forget();
+        self.offline.send_replace(false);
     }
 
     pub fn addr(&self) -> String {
@@ -162,24 +181,36 @@ pub fn is_cmd(args: &[Vec<u8>], name: &[u8]) -> bool {
         .is_some_and(|arg| arg.eq_ignore_ascii_case(name))
 }
 
-pub async fn fake_node(cluster: Arc<Cluster>, handler: Handler) -> FakeNode {
-    fake_node_at(cluster, handler, 0).await
+/// Reserve an unreachable address without releasing it to another test.
+/// Calling `listen` later brings the node up on that same socket.
+pub fn parked_socket() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket
 }
 
-/// Bind a fake node on `port` (0 = any free port).
+pub async fn fake_node(cluster: Arc<Cluster>, handler: Handler) -> FakeNode {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fake_node_on(cluster, handler, listener)
+}
+
+/// Serve the fake node on an already-bound listener.
 ///
 /// Default replies: `HELLO` is rejected (RESP2), `CLUSTER SLOTS` comes from
 /// the shared state, `PING` is `PONG`, `GET` is nil, `DBSIZE` is 0, and
 /// everything else is `OK`.
-pub async fn fake_node_at(cluster: Arc<Cluster>, handler: Handler, port: u16) -> FakeNode {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap();
+pub fn fake_node_on(
+    cluster: Arc<Cluster>,
+    handler: Handler,
+    listener: tokio::net::TcpListener,
+) -> FakeNode {
     let port = listener.local_addr().unwrap().port();
     let accepted = Arc::new(AtomicUsize::new(0));
     let commands = Arc::new(Mutex::new(Vec::new()));
-    let (kill, _) = tokio::sync::watch::channel(0u64);
-    let kill_tx = kill.clone();
+    let (offline, _) = tokio::sync::watch::channel(false);
+    let offline_tx = offline.clone();
+    let rejected = Arc::new(tokio::sync::Semaphore::new(0));
+    let rejected_in_task = rejected.clone();
     let (pushes, _) = tokio::sync::broadcast::channel(64);
     let pushes_tx = pushes.clone();
     let accepted_in_task = accepted.clone();
@@ -189,12 +220,16 @@ pub async fn fake_node_at(cluster: Arc<Cluster>, handler: Handler, port: u16) ->
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
+            let mut kill_rx = offline_tx.subscribe();
+            if *kill_rx.borrow_and_update() {
+                drop(stream);
+                rejected_in_task.add_permits(1);
+                continue;
+            }
             accepted_in_task.fetch_add(1, Ordering::SeqCst);
             let cluster = cluster.clone();
             let handler = handler.clone();
             let commands = commands_in_task.clone();
-            let mut kill_rx = kill_tx.subscribe();
-            kill_rx.borrow_and_update();
             let mut push_rx = pushes_tx.subscribe();
             tokio::spawn(async move {
                 let mut framed = Framed::new(RedisStream::Tcp(stream), RespCodec::new());
@@ -290,7 +325,8 @@ pub async fn fake_node_at(cluster: Arc<Cluster>, handler: Handler, port: u16) ->
         port,
         accepted,
         commands,
-        kill,
+        offline,
+        rejected,
         pushes,
         task,
     }

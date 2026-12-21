@@ -1571,7 +1571,8 @@ class WeeklyComparisonExecutionTests(unittest.TestCase):
             tools.mkdir()
             scripts = root / "scripts/benchmarks"
             scripts.mkdir(parents=True)
-            for name in ("sanitize_metadata.py", "render_results.py", "validate_weekly_results.py"):
+            for name in ("artifact_manifest.py", "sanitize_metadata.py", "render_results.py",
+                         "validate_weekly_results.py"):
                 if (SCRIPT_DIR / name).exists():
                     (scripts / name).write_text((SCRIPT_DIR / name).read_text(), encoding="utf-8")
             for name in ("standalone-bench", "cluster-bench", "cluster-bench-replica"):
@@ -1674,13 +1675,57 @@ class WeeklyComparisonExecutionTests(unittest.TestCase):
                         rows = json.loads(artifacts[f"{name}.json"])
                         self.assertEqual(len(rows[0]["samples"]), 3)
                         self.assertIn(f"{name}.log", artifacts)
-                    self.assertEqual(len(artifacts), 7 + 2 * len(names))
+                    self.assertEqual(len(artifacts), 8 + 2 * len(names))
+                    manifest = json.loads(artifacts["weekly-manifest.json"])
+                    self.assertEqual(manifest["package"], package)
+                    self.assertEqual(set(manifest["files"]), set(artifacts) - {"weekly-manifest.json"})
+                    for name, record in manifest["files"].items():
+                        self.assertEqual(record["bytes"], len(artifacts[name]))
+                        self.assertEqual(record["sha256"], hashlib.sha256(artifacts[name]).hexdigest())
+
+    def test_weekly_archive_verification_requires_the_original_complete_files(self):
+        package = "cluster-bench"
+        execution, artifacts, _ = self.run_step(package)
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name, data in artifacts.items():
+                (root / name).write_bytes(data)
+
+            def verify(expected):
+                result = subprocess.run(
+                    WeeklyConfigurationTests().command(root, package) + ["--recorded-config", "--verify-manifest"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected:
+                    self.assertIn("weekly validation failed", result.stderr)
+                return result.stderr
+
+            verify(0)
+            for name in ["Cargo.lock", "source-sha.txt", "configuration.json", "cluster-bench.log",
+                         "cluster-bench-replica.json", "dependencies.json", "weekly-manifest.json"]:
+                with self.subTest(name=name):
+                    path = root / name
+                    path.write_bytes(artifacts[name] + b" ")
+                    verify(1)
+                    path.write_bytes(artifacts[name])
+            extra = root / "old-run.json"
+            extra.write_text("[]")
+            self.assertIn("unexpected files ['old-run.json']", verify(1))
+            extra.unlink()
+            metadata = root / "dependencies.json"
+            metadata.unlink()
+            self.assertIn("missing files ['dependencies.json']", verify(1))
+            metadata.symlink_to(root / "configuration.json")
+            verify(1)
 
     def test_failed_measurement_retains_provenance_and_diagnostics(self):
         for package in ("standalone-bench", "cluster-bench"):
             with self.subTest(package=package):
                 execution, artifacts, calls = self.run_step(package, existing_lock=True, fail=True)
                 self.assertEqual(execution.returncode, 23, execution.stderr)
+                self.assertNotIn("weekly-manifest.json", artifacts)
                 self.assert_provenance(artifacts, existing_lock=True)
                 self.assertIn(b"fixture measurement failure", artifacts[f"{package}.log"])
                 self.assertEqual(artifacts[f"{package}.json"], b"")
@@ -1716,6 +1761,7 @@ class WeeklyComparisonExecutionTests(unittest.TestCase):
                 self.assertNotEqual(execution.returncode, 0)
                 self.assertIn("weekly validation failed", execution.stderr)
                 self.assert_provenance(artifacts, existing_lock=True)
+                self.assertNotIn("weekly-manifest.json", artifacts)
                 self.assertEqual(json.loads(artifacts[f"{name}.json"])[0]["errors"], 1)
                 self.assertIn(f"{name}.log", artifacts)
 

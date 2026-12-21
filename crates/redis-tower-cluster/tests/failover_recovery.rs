@@ -7,7 +7,7 @@ use bytes::Bytes;
 use fake_cluster::*;
 use redis_tower::commands::RawCommand;
 use redis_tower_cluster::{ClusterConnection, MultiplexedClusterClient, ReadPreference};
-use redis_tower_core::Frame;
+use redis_tower_core::{ConnectionConfig, Frame, RedisError};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
@@ -126,6 +126,69 @@ async fn keyed_write_answered_readonly_is_rerouted_inside_the_refresh_window() {
         .await
         .expect("ClusterConnection keyed write answered READONLY");
     assert_eq!(b.received("SET"), 2);
+}
+
+#[tokio::test]
+async fn zero_redirect_budget_heals_multiplexed_routes_without_replaying_writes() {
+    for name in ["SET", "FLUSHALL"] {
+        let cluster = Cluster::new();
+        let a = fake_node(
+            cluster.clone(),
+            Arc::new(move |request| {
+                request
+                    .is(name.as_bytes())
+                    .then(|| Action::Reply(err(READONLY_ERR)))
+            }),
+        )
+        .await;
+        let b = fake_node(cluster.clone(), default_handler()).await;
+        cluster.set(slots(vec![(0, 16383, a.port, vec![])]));
+        let client = MultiplexedClusterClient::builder(a.addr())
+            .max_redirects(0)
+            .connect()
+            .await
+            .unwrap();
+        let mut direct = ClusterConnection::builder(a.addr())
+            .max_redirects(0)
+            .connect()
+            .await
+            .unwrap();
+        cluster.set(slots(vec![(0, 16383, b.port, vec![])]));
+        let command = || match name {
+            "SET" => RawCommand::new("SET").arg("k").arg("v"),
+            _ => RawCommand::new("FLUSHALL"),
+        };
+
+        assert!(
+            direct
+                .execute(command())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("READONLY")
+        );
+        assert!(
+            client
+                .execute(command())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("READONLY")
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.topology().await.master_for_slot(0).unwrap().port != b.port {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("READONLY should schedule background discovery");
+        assert_eq!(a.received(name), 2);
+        assert_eq!(b.received(name), 0, "the rejected command was replayed");
+        direct.refresh_topology().await.unwrap();
+        direct.execute(command()).await.unwrap();
+        client.execute(command()).await.unwrap();
+        assert_eq!(b.received(name), 2);
+    }
 }
 
 /// READONLY on every attempt exhausts the redirect budget and surfaces the
@@ -376,19 +439,24 @@ async fn direct_master_loss_refreshes_before_the_next_write_without_replay() {
     assert_eq!(b.received("INCR"), 1);
 }
 
+// Some kernels silently drop SYNs to a bound socket without a listener.
+fn bounded_dial() -> ConnectionConfig {
+    ConnectionConfig::default().with_connect_timeout(Some(Duration::from_millis(500)))
+}
+
 #[tokio::test]
 async fn failed_replica_rebuild_backs_off_during_ordinary_reads() {
     let cluster = Cluster::new();
     let a = fake_node(cluster.clone(), default_handler()).await;
     cluster.set(slots(vec![(0, 16383, a.port, vec![])]));
     let client = MultiplexedClusterClient::builder(a.addr())
+        .connection_config(bounded_dial())
         .read_preference(ReadPreference::PreferReplica)
         .connect()
         .await
         .unwrap();
-    let offline = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let offline = parked_socket();
     let port = offline.local_addr().unwrap().port();
-    drop(offline);
     cluster.set(slots(vec![(0, 16383, a.port, vec![port])]));
     client.refresh_topology().await.unwrap();
     let before = cluster.refreshes();
@@ -410,14 +478,17 @@ async fn cluster_connection_refresh_survives_a_dead_seed_and_moves_the_default()
     let cluster = Cluster::new();
     let a = fake_node(cluster.clone(), default_handler()).await;
     let b = fake_node(cluster.clone(), default_handler()).await;
-    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = parked_socket();
     let dead_port = dead.local_addr().unwrap().port();
-    drop(dead);
     cluster.set(slots(vec![
         (0, 8191, a.port, vec![]),
         (8192, 16383, b.port, vec![]),
     ]));
-    let mut conn = ClusterConnection::connect(&a.addr()).await.unwrap();
+    let mut conn = ClusterConnection::builder(a.addr())
+        .connection_config(bounded_dial())
+        .connect()
+        .await
+        .unwrap();
 
     // a dies; b takes every slot, and a not-yet-reachable master is listed.
     a.kill_connections();
@@ -460,16 +531,13 @@ async fn multiplexed_replica_reads_recover_after_the_replica_restarts() {
             .unwrap();
         assert_eq!(b.received("GET"), 1);
 
-        // Connections closed and the port refusing for longer than the
-        // worker's bounded reconnect budget.
-        drop(b);
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let b = fake_node_at(cluster.clone(), default_handler(), b_port).await;
+        // Exhaust the worker's initial reconnect attempt and three retries.
+        b.restart_after(Duration::from_secs(2), 4).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let result = client.execute(RawCommand::new("GET").arg("k")).await;
-            if result.is_ok() && b.received("GET") > 0 {
+            if result.is_ok() && b.received("GET") > 1 {
                 break;
             }
             assert!(
@@ -559,10 +627,13 @@ async fn cluster_connection_backs_off_a_replica_whose_reconnect_fails() {
             .contains("ReadPreference::Replica requires"),
         "{error}"
     );
+    let flush = || RawCommand::new("SCRIPT").arg("FLUSH");
+    conn.execute(flush()).await.unwrap();
+    assert_eq!(a.received("SCRIPT"), 1, "fan-out still reaches the master");
     assert_eq!(
         b.accepted.load(Ordering::SeqCst),
         attempts,
-        "no reconnect inside the backoff"
+        "neither reads nor fan-out should redial during backoff"
     );
 
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -574,6 +645,12 @@ async fn cluster_connection_backs_off_a_replica_whose_reconnect_fails() {
     conn.execute(get())
         .await
         .expect("replica reads resume once it accepts connections again");
+    conn.execute(flush()).await.unwrap();
+    assert_eq!(
+        b.received("SCRIPT"),
+        1,
+        "fan-out reaches the recovered replica"
+    );
 }
 
 /// Under `ReadPreference::Master` replicas have no connection, and a refresh
@@ -768,9 +845,8 @@ async fn host_less_redirects_resolve_to_the_replying_nodes_host() {
 async fn connect_tolerates_an_unreachable_master_and_connects_it_lazily() {
     let cluster = Cluster::new();
     let a = fake_node(cluster.clone(), default_handler()).await;
-    let parked = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let parked = parked_socket();
     let late_port = parked.local_addr().unwrap().port();
-    drop(parked);
     cluster.set(slots(vec![
         (0, 8191, a.port, vec![]),
         (8192, 16383, late_port, vec![]),
@@ -779,10 +855,13 @@ async fn connect_tolerates_an_unreachable_master_and_connects_it_lazily() {
     let late_key = key_in(8192, 16383);
     let get = |key: &str| RawCommand::new("GET").arg(key);
 
-    let client = MultiplexedClusterClient::connect(&a.addr())
+    let client = MultiplexedClusterClient::builder(a.addr())
+        .connection_config(bounded_dial())
+        .connect()
         .await
         .expect("multiplexed connect with one unreachable master");
     let mut direct = ClusterConnection::builder(a.addr())
+        .connection_config(bounded_dial())
         .max_redirects(0)
         .connect()
         .await
@@ -794,8 +873,8 @@ async fn connect_tolerates_an_unreachable_master_and_connects_it_lazily() {
         direct.execute(get(&late_key)).await.unwrap_err(),
     ] {
         assert!(
-            error.is_connection_error(),
-            "the unreachable owner's slots fail as a connection error: {error:?}"
+            error.is_connection_error() || matches!(error, RedisError::ConnectTimeout),
+            "the unreachable owner's slots fail during connect: {error:?}"
         );
     }
     assert_eq!(
@@ -805,7 +884,11 @@ async fn connect_tolerates_an_unreachable_master_and_connects_it_lazily() {
     );
 
     // The master comes up: its slots work without reconnecting the client.
-    let late = fake_node_at(cluster.clone(), default_handler(), late_port).await;
+    let late = fake_node_on(
+        cluster.clone(),
+        default_handler(),
+        parked.listen(128).unwrap(),
+    );
     client.execute(get(&late_key)).await.unwrap();
     direct.execute(get(&late_key)).await.unwrap();
     assert_eq!(late.received("GET"), 2);
@@ -816,16 +899,76 @@ async fn connect_tolerates_an_unreachable_master_and_connects_it_lazily() {
 async fn connect_fails_when_no_master_is_reachable() {
     let cluster = Cluster::new();
     let seed = fake_node(cluster.clone(), default_handler()).await;
-    let parked = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let parked = parked_socket();
     let dead_port = parked.local_addr().unwrap().port();
-    drop(parked);
     cluster.set(slots(vec![(0, 16383, dead_port, vec![])]));
     assert!(
-        MultiplexedClusterClient::connect(&seed.addr())
+        MultiplexedClusterClient::builder(seed.addr())
+            .connection_config(bounded_dial())
+            .connect()
             .await
             .is_err()
     );
-    assert!(ClusterConnection::connect(&seed.addr()).await.is_err());
+    assert!(
+        ClusterConnection::builder(seed.addr())
+            .connection_config(bounded_dial())
+            .connect()
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn node_scoped_commands_use_the_seed_before_slots_are_assigned() {
+    let cluster = Cluster::new();
+    let seed = fake_node(
+        cluster.clone(),
+        Arc::new(|request| {
+            request
+                .is(b"DBSIZE")
+                .then_some(Action::Reply(Frame::Integer(0)))
+        }),
+    )
+    .await;
+    cluster.set(slots(vec![]));
+    let client = MultiplexedClusterClient::connect(&seed.addr())
+        .await
+        .unwrap();
+    let mut direct = ClusterConnection::connect(&seed.addr()).await.unwrap();
+    assert_eq!(
+        client.execute(RawCommand::new("DBSIZE")).await.unwrap(),
+        Frame::Integer(0)
+    );
+    assert_eq!(
+        direct.execute(RawCommand::new("DBSIZE")).await.unwrap(),
+        Frame::Integer(0)
+    );
+    assert_eq!(seed.received("DBSIZE"), 2);
+}
+
+#[tokio::test]
+async fn direct_service_rejects_partial_fan_out_and_nonzero_select_before_io() {
+    use tower_service::Service;
+
+    let cluster = Cluster::new();
+    let a = fake_node(cluster.clone(), default_handler()).await;
+    let b = fake_node(cluster.clone(), default_handler()).await;
+    cluster.set(slots(vec![
+        (0, 8191, a.port, vec![]),
+        (8192, 16383, b.port, vec![]),
+    ]));
+    let mut direct = ClusterConnection::connect(&a.addr()).await.unwrap();
+    for (command, reason) in [
+        (RawCommand::new("FLUSHALL"), "execute"),
+        (RawCommand::new("select").arg("1"), "only database 0"),
+    ] {
+        let err = direct.call(command).await.unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+    for node in [&a, &b] {
+        assert_eq!(node.received("FLUSHALL"), 0);
+        assert_eq!(node.received("SELECT"), 0);
+    }
 }
 
 /// redis-rs #2474: node-scoped commands reached only the keyless default
@@ -1106,6 +1249,18 @@ async fn nonzero_databases_are_rejected() {
         .is_err(),
         "pipelines reject it before any I/O"
     );
+    let error = redis_tower::TransactionExecutor::execute_transaction(
+        &mut direct,
+        vec![],
+        vec![redis_tower_protocol::helpers::array(vec![
+            redis_tower_protocol::helpers::bulk("SELECT"),
+            redis_tower_protocol::helpers::bulk("4"),
+        ])],
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("only database 0"), "{error}");
+    assert_eq!(a.received("MULTI"), 0, "preflight must precede MULTI");
     assert_eq!(a.received("SELECT"), 1, "only SELECT 0 reached the node");
 
     for url in [
@@ -1243,14 +1398,17 @@ async fn cluster_connection_refresh_moves_the_default_to_a_connected_master() {
     let cluster = Cluster::new();
     let a = fake_node(cluster.clone(), default_handler()).await;
     let c = fake_node(cluster.clone(), default_handler()).await;
-    let parked = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let parked = parked_socket();
     let unreachable = parked.local_addr().unwrap().port();
-    drop(parked);
     cluster.set(slots(vec![
         (0, 8191, a.port, vec![]),
         (8192, 16383, c.port, vec![]),
     ]));
-    let mut conn = ClusterConnection::connect(&a.addr()).await.unwrap();
+    let mut conn = ClusterConnection::builder(a.addr())
+        .connection_config(bounded_dial())
+        .connect()
+        .await
+        .unwrap();
 
     // a is replaced by an unreachable master listed first; c stays up.
     drop(a);

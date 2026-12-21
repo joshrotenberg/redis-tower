@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
+import artifact_manifest
 import render_results
 
 
@@ -117,6 +118,42 @@ def validate_weekly(
     return len(records) + len(replicas)
 
 
+WEEKLY_MANIFEST = "weekly-manifest.json"
+
+
+def weekly_manifest(result_dir: Path, package: str, *, verify: bool) -> bytes:
+    """Derive an exact package inventory without trusting paths from the archive."""
+    files = {"Cargo.lock", "configuration.json", "source-sha.txt", "dependencies.json",
+             "redis-version.txt", "rust-version.txt", "cargo-version.txt",
+             f"{package}.json", f"{package}.log"}
+    if package == "cluster-bench":
+        files.update({"cluster-bench-replica.json", "cluster-bench-replica.log"})
+    return inventory_bytes(result_dir, package, files, verify=verify)
+
+
+def inventory_bytes(result_dir: Path, package: str, files: set[str], *, verify: bool) -> bytes:
+    """Require the package's exact file set before hashing any input."""
+    artifact_manifest._require_result_directory(result_dir)
+    expected = files | {WEEKLY_MANIFEST} if verify else files
+    actual = {entry.name for entry in result_dir.iterdir()}
+    if actual != expected:
+        raise render_results.ResultError(
+            f"weekly archive has missing files {sorted(expected - actual)!r} "
+            f"and unexpected files {sorted(actual - expected)!r}"
+        )
+    records = {}
+    for name in sorted(files):
+        record = artifact_manifest._file_record(result_dir / name)
+        if not name.endswith(".log") and not record["bytes"]:
+            raise render_results.ResultError(f"empty weekly evidence file: {name}")
+        records[name] = record
+    source = (result_dir / "source-sha.txt").read_text(encoding="utf-8").strip()
+    if len(source) != 40 or any(c not in "0123456789abcdef" for c in source):
+        raise render_results.ResultError("expected a full source commit in source-sha.txt")
+    manifest = dict(schema_version=1, package=package, source_sha=source, files=records)
+    return (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
 def positive_integer(value: str) -> int:
     parsed = nonnegative_integer(value)
     if parsed == 0:
@@ -150,6 +187,11 @@ def main() -> int:
                       help="write expected inputs before measurement; do not validate results")
     mode.add_argument("--recorded-config", action="store_true",
                       help="validate results using retained configuration.json")
+    manifest = parser.add_mutually_exclusive_group()
+    manifest.add_argument("--write-manifest", action="store_true",
+                          help="record the complete weekly artifact after validation")
+    manifest.add_argument("--verify-manifest", action="store_true",
+                          help="verify every archived file and repeat validation")
     parser.add_argument("--payload-sizes", type=integer_csv)
     parser.add_argument("--concurrency", type=integer_csv)
     parser.add_argument("--runs", type=positive_integer)
@@ -158,6 +200,8 @@ def main() -> int:
     parser.add_argument("--pipeline-concurrency", type=integer_csv)
     parser.add_argument("--pipeline-commands", type=positive_integer)
     args = parser.parse_args()
+    if (args.write_manifest or args.verify_manifest) and not args.recorded_config:
+        parser.error("weekly manifests require --recorded-config")
     knobs = (args.payload_sizes, args.concurrency, args.runs, args.secs,
              args.pipeline_concurrency, args.pipeline_commands, args.warmup)
     if args.recorded_config:
@@ -170,6 +214,13 @@ def main() -> int:
     elif not args.record_config and args.warmup is not None:
         parser.error("--warmup applies only to --record-config")
     try:
+        manifest_path = args.result_dir / WEEKLY_MANIFEST
+        if args.write_manifest or args.verify_manifest:
+            contents = weekly_manifest(args.result_dir, args.package, verify=args.verify_manifest)
+            if args.verify_manifest:
+                artifact_manifest._require_regular_file(manifest_path)
+                if manifest_path.read_bytes() != contents:
+                    raise render_results.ResultError("weekly manifest does not match retained files")
         if args.recorded_config:
             config = load_configuration(args.result_dir, args.package)
             args.payload_sizes = config["payload_sizes"]
@@ -199,7 +250,10 @@ def main() -> int:
             pipeline_concurrencies=args.pipeline_concurrency,
             pipeline_commands=args.pipeline_commands,
         )
-    except (render_results.ResultError, OSError) as error:
+        if args.write_manifest:
+            with manifest_path.open("xb") as output:
+                output.write(contents)
+    except (render_results.ResultError, artifact_manifest.ManifestError, OSError, UnicodeError) as error:
         print(f"weekly validation failed: {error}", file=sys.stderr)
         return 1
     print(f"validated {args.package}: {cells} cells, {cells * args.runs} retained samples")

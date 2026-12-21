@@ -26,15 +26,32 @@ Client choice has a larger effect than most numeric knobs:
 | Repeated master-routed Cluster reads with bounded staleness | `CachedMultiplexedClusterClient` | One slot-aware shared cache with complete per-master RESP3 invalidation coverage |
 | Sentinel-managed primary with failover | `MultiplexedSentinelClient::connect_with_reconnect` | Re-discovers and verifies the primary after failure or READONLY |
 
-Never send `BLPOP`, `BRPOP`, blocking `XREAD` / `XREADGROUP`, or another
-blocking command through a shared `MultiplexedClient`. One blocked Redis
-connection stalls its pipeline worker and every clone. Isolate blocking traffic
-on dedicated or pooled connections, and ensure the pool has enough independent
-slots for the maximum intended number of simultaneous blockers.
+Blocking commands cannot share a multiplexed connection: one blocked Redis
+connection would stall its pipeline worker and every clone. Standalone, Cluster,
+and Sentinel multiplexed clients therefore reject `BLPOP`, `BRPOP`, `BLMOVE`,
+the other blocking pops, `XREAD` / `XREADGROUP` with `BLOCK`, `WAIT` /
+`WAITAOF` (a zero timeout with too few replicas never returns), and any typed
+command whose `is_blocking()` is true, before anything is sent. Isolate blocking
+traffic on dedicated or pooled connections, and ensure the pool has enough
+independent slots for the maximum intended number of simultaneous blockers.
+Raw stream-read options are checked in any Redis-accepted order, including
+NUL-terminated option names. Group/consumer names and stream keys keep their
+binary contents and are not interpreted as options.
 
 Likewise, keep `PubSubConnection` and `MonitorStream` dedicated. Redis changes
 the connection's mode for pub/sub and MONITOR, and MONITOR itself has a large
-server-side throughput cost.
+server-side throughput cost. Multiplexed clients reject the commands that would
+otherwise corrupt the shared session for every clone: subscriptions, `MONITOR`,
+`SYNC`/`PSYNC`, `RESET`, `HELLO`, `QUIT`, `CLIENT REPLY`, and stand-alone
+`MULTI`/`EXEC`/`DISCARD`/`WATCH` (use `Transaction`, whose batch stays
+contiguous). Blocking commands are also rejected inside transaction batches:
+a refused `MULTI` would let them run outside a transaction. Malformed
+`UNWATCH` is rejected before the batch is written. If actual control replies
+leave `WATCH` or `MULTI` state, the socket is discarded; a factory-backed client
+reconnects. Callers flushed behind that request fail with `ConnectionClosed`
+because their results may be affected; their commands may already have run.
+`AUTH` remains allowed so credential rotation can re-authenticate the shared worker. `SELECT` and `CLIENT SETNAME` are allowed but apply to every
+clone and are reverted by a reconnect; put them in the connection factory.
 
 ## Plan for Smart Client Handoff maintenance
 
@@ -55,10 +72,12 @@ must happen inside the factory. Set its connect timeout and reconnect budget so
 it can establish a usable connection within the remaining half of the TTL.
 
 Once `MOVING` has been accepted, the worker lets any active batch make one
-completion attempt and does not replay it for the handoff. Newly queued work is
-held until replacement succeeds; if the reconnect budget is exhausted, that
-work fails instead of being sent on an unverified connection. Account for this
-pause when choosing queue capacity and end-to-end deadlines.
+completion attempt and does not replay it for the handoff. Newly queued work
+waits for the first replacement attempt. If connecting or registering fails,
+queued requests receive `RedisError::ConnectionClosed`. New requests also fail
+while the worker retries in the background within its reconnect budget.
+Allow for the half-TTL pause in end-to-end deadlines and retry only operations
+that are safe to repeat.
 
 `MIGRATING` is observational only and does not reconnect. Use
 `from_factory_with_maintenance_and_events` and its lifecycle event bus if the
@@ -226,6 +245,33 @@ Pool guidance:
   allow, plus deliberate headroom for health/control traffic. Enforce a higher-
   level concurrency limit rather than letting callers grow without bound.
 - Use a stable, unique `PoolConfig::name`; it becomes the pool metrics label.
+
+### Exclusive WATCH transactions
+
+Use `pool.checkout().await?` on a standalone pool and pass the guard to
+`transaction_with_retries`. Every read and the transaction use the same
+connection. Ordinary calls to `pool.execute` can select different slots.
+If all slots are busy and the pool cannot grow, a command waits on its
+selected slot even if another becomes available first. Keep checkouts
+short and set an acquisition timeout when mixing these workloads.
+
+A checkout uses the acquisition timeout and counts as in flight until
+released. Avoid acquiring another slot inside a checkout. Shutdown waits
+for outstanding guards. Pool-wide `health_check` and `reauthenticate_all`
+wait on busy slots, so one long checkout can delay readiness or rotation on
+subsequent slots. The periodic health prober skips busy slots.
+
+Call `guard.release().await` even after a transaction error. It checks for
+an OK reply to UNWATCH. Handle cleanup errors separately. A failed release
+does not imply that EXEC failed, and retrying can duplicate a committed
+write. A failed or cancelled release, or dropping a guard directly, retires
+the socket. Waiters retry slot selection within the original acquisition
+budget. A retained factory can replenish capacity on demand.
+Pools built with `connect`, `connect_with_config` or `from_connections`
+permanently lose retired slots. Prefer `connect_with_factory` if callers can
+be cancelled. Save the transaction result before using `?` so ordinary
+errors still allow release. Bound the whole operation, including cleanup. Use a
+dedicated connection for subscriptions, blocking commands and session changes.
 
 Inspect `pool.stats()` for current/min/max size, idle and in-flight counts,
 active-probe health, replication lag, and cumulative idle reaping. Acquisition
@@ -584,6 +630,20 @@ them.
 
 ## Decide whether to queue while offline
 
+A factory-backed `MultiplexedClient` (including `connect_lazy` and the
+per-node workers of the Cluster and Sentinel multiplexed clients) holds
+commands that were queued when the connection dropped for one reconnect
+attempt, so an immediate reconnect is transparent. Once an attempt fails, the
+outage is treated as real: queued commands and every command issued while the
+worker keeps retrying fail with `ConnectionClosed` instead of waiting behind a
+reconnect budget that, by default, never runs out. Reconnecting continues in
+the background. Because no connect or response timeout is set by default,
+configure `ReconnectConfig::connect_timeout` (otherwise a black-holed endpoint
+holds that first attempt for the OS TCP timeout) and
+`AutoPipelineConfig::response_timeout` (otherwise a server that stops answering
+is never detected). Use `MultiplexedClient::retry` for idempotent commands that
+should ride out a short outage; for Sentinel this includes the failover window.
+
 `ResilientRedisClient` fails later work while reconnecting by default. For a
 workload that benefits from waiting through a short outage, enable its bounded
 offline queue explicitly:
@@ -726,6 +786,18 @@ production failover. Configure Sentinel-hop and Redis-node credentials/TLS
 separately when the deployment does; the client re-queries Sentinel, verifies
 `ROLE`, and reconnects after a transport failure or a `READONLY` response from
 a demoted primary.
+
+Every Sentinel connect path, including the initial one, checks `ROLE` on the
+node a Sentinel names. When that node reports `slave` or `sentinel`, the client
+asks the next Sentinel in the list during the same attempt instead of trusting
+the first answer, so one stale Sentinel cannot pin the client to a replica.
+Connection setup and role verification share a two-second budget per node,
+alongside a one-second budget per Sentinel query. Tune the node budget with
+`node_check_timeout` on the builder if TLS or authentication needs more time.
+A hung former primary is skipped the same way. Authentication failures and
+other server errors also skip the node. Discovery trusts the Sentinel's word
+only when ACLs deny `ROLE` or the command is disabled. Grant `+role` to
+enable verification for restricted users.
 
 Test the complete failure path under load:
 
@@ -875,8 +947,28 @@ in flight. For clone-heavy or trait-erased hosts, call the retained
 `AutoPipelineShutdownHandle::shutdown().await` instead. It atomically stops new
 admission across all clones, drains already accepted work while the connection
 is usable, cancels reconnect/backoff work, and joins the worker. Surviving
-client clones then return `ConnectionClosed` and can be dropped without the
-unfinished-worker warning.
+client clones then return `ConnectionClosed` and can be dropped quietly. The
+unfinished-worker warning fires only when the last handle goes away while
+requests are still queued or in flight, never for an idle client.
+
+`MultiplexedClusterClient::shutdown_handle()` is the cluster equivalent: its
+`ClusterShutdownHandle` stops admission on every clone, keeps background and
+explicit topology refreshes from installing new node services, and drains and
+joins every per-node worker, including ones a refresh replaced and is still
+draining. Aborting cancels background refreshes. Caller-owned refreshes and
+node handshakes return `ConnectionClosed` when next polled after abort.
+
+Draining waits for replies to requests that were already written. When
+the queue is empty, shutdown can discard a batch whose callers all gave up.
+Otherwise the worker needs the connection for queued requests. Waiting for
+a reply during graceful shutdown is bounded only by
+`AutoPipelineConfig::response_timeout`; without one, a node that stops
+answering can hold `shutdown()` open indefinitely. Hosts that must finish
+teardown on a deadline should call `shutdown_timeout(grace)` on either handle.
+It drains for up to `grace`, then aborts: everything still queued or awaiting a
+reply fails with `ConnectionClosed`, and commands already written have unknown
+outcomes. It returns `ShutdownOutcome::Drained` or `ShutdownOutcome::Aborted`.
+`abort()` skips the drain entirely.
 
 ## A repeatable tuning loop
 

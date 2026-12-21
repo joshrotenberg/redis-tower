@@ -1163,6 +1163,58 @@ async fn moving_decoded_before_batch_eof_reconnects_once_and_deduplicates_replay
 }
 
 #[tokio::test]
+async fn moving_fails_queued_work_after_one_failed_registration_then_recovers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let factory = ScriptedResp3Factory::new(listener.local_addr().unwrap());
+    let events = ConnectionEventBus::new(32);
+    let mut stream = events.subscribe();
+    let (client, mut original) = tokio::join!(
+        MultiplexedClient::from_factory_with_maintenance_and_events(
+            factory,
+            pipeline_config(),
+            reconnect_config(1),
+            events,
+        ),
+        accept_registered(&listener),
+    );
+    let (client, handle) = client.unwrap();
+    send(&mut original, moving(96, 0), "starting maintenance").await;
+    let mut replacement = accept_resp3(&listener).await;
+    // Hold registration until a request is queued, then fail only that
+    // attempt. The request must finish before the next handshake can succeed.
+    let mut queued = Box::pin(client.execute(Ping::new()));
+    assert!(futures::poll!(&mut queued).is_pending());
+    expect_registration(
+        &mut replacement,
+        Frame::Error(Bytes::from_static(b"ERR refused")),
+    )
+    .await;
+    let mut next = accept_resp3(&listener).await;
+    let result = short_bounded("failing queued work during the retry", queued).await;
+    assert!(matches!(result, Err(RedisError::ConnectionClosed)));
+    expect_registration(&mut next, Frame::SimpleString(Bytes::from_static(b"OK"))).await;
+    next_event_matching(&mut stream, "waiting for recovery", |event| {
+        matches!(event, ConnectionEvent::Reconnected { attempts: 2, .. })
+    })
+    .await;
+    let (ping, ()) = tokio::join!(client.execute(Ping::new()), async {
+        assert_command(
+            &receive(&mut next, "reading PING after recovery").await,
+            &["PING"],
+        );
+        send(
+            &mut next,
+            Frame::SimpleString(Bytes::from_static(b"PONG")),
+            "answering PING",
+        )
+        .await;
+    });
+    assert_eq!(ping.unwrap(), "PONG");
+    handle.shutdown().await;
+    shutdown(client).await;
+}
+
+#[tokio::test]
 async fn moving_reconnect_exhaustion_fails_queued_work() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let factory = ScriptedResp3Factory::new(listener.local_addr().unwrap()).failing_from(1);

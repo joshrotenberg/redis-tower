@@ -221,6 +221,10 @@ pub use redis_tower::ReadPreference;
 /// combined replies, exactly as described for
 /// [`MultiplexedClusterClient`](crate::MultiplexedClusterClient).
 ///
+/// Use [`Self::execute`] for redirects and node-scoped commands. The
+/// [`tower_service::Service`] implementation routes to one connected socket
+/// and rejects commands that require fan-out before sending anything.
+///
 /// # Concurrency
 ///
 /// `ClusterConnection` requires exclusive (`&mut self`) access for all
@@ -369,6 +373,9 @@ impl ClusterConnectionBuilder {
     /// replies (and `READONLY` from a demoted master) share the same
     /// follow-up budget. Once it is spent, the server's last reply -- `MOVED`,
     /// `ASK`, `TRYAGAIN`, `CLUSTERDOWN`, `READONLY` -- is returned as the error.
+    /// No extra discovery round trip is made for an exhausted `READONLY`.
+    /// With a zero budget, call [`ClusterConnection::refresh_topology`]
+    /// before issuing a new command after a demotion.
     /// Defaults to 5.
     pub fn max_redirects(mut self, max: usize) -> Self {
         self.max_redirects = max;
@@ -947,13 +954,13 @@ impl ClusterConnection {
                         // it (see MultiplexedClusterClient), so re-sending is
                         // safe even for a non-idempotent write. Refresh inline:
                         // this connection is exclusively owned.
+                        if followups_used >= self.max_redirects {
+                            return Err(redis_error_from_reply(&response));
+                        }
                         tracing::warn!(
                             node = %target_node,
                             "cluster: master answered READONLY; refreshing topology"
                         );
-                        if followups_used >= self.max_redirects {
-                            return Err(redis_error_from_reply(&response));
-                        }
                         followups_used += 1;
                         if let Err(error) = self.refresh_topology().await {
                             tracing::debug!(%error, "cluster: refresh after READONLY failed");
@@ -1004,11 +1011,21 @@ impl ClusterConnection {
             std::collections::BTreeMap::new();
         let mut rounds = 0usize;
         loop {
-            let masters = dedup_node_addrs(self.topology.master_addrs());
+            let mut masters = dedup_node_addrs(self.topology.master_addrs());
+            // A new cluster can report no slots yet. Keep bootstrap commands
+            // on the same seed as other keyless commands.
+            if masters.is_empty() {
+                masters.push(self.default_node.clone());
+            }
             let replicas = if fan_out.targets == NodeTargets::MastersAndReplicas
                 && self.read_preference != ReadPreference::Master
             {
-                dedup_node_addrs(self.topology.replica_addrs())
+                let mut replicas = dedup_node_addrs(self.topology.replica_addrs());
+                let now = Instant::now();
+                replicas.retain(|addr| {
+                    self.replica_eligible(addr, RoutingSockets::ReconnectExcept(&[]), now)
+                });
+                replicas
             } else {
                 Vec::new()
             };
@@ -1074,6 +1091,7 @@ impl ClusterConnection {
             // Avoid spending every retry on the same demoted master
             // before the promotion becomes visible in CLUSTER SLOTS.
             if !demoted
+                || self.topology.slot_ranges().is_empty()
                 || self.topology.master_addrs().iter().any(|owner| {
                     let addr = owner.addr_string();
                     retry.iter().any(|(node, _)| *node == addr)
@@ -1220,28 +1238,30 @@ impl ClusterConnection {
         .then_some(owner)
     }
 
+    /// Reads and fan-out share the same reconnect backoff. A usable
+    /// replica socket needs no reconnect, even during backoff.
+    fn replica_eligible(&self, addr: &str, sockets: RoutingSockets<'_>, now: Instant) -> bool {
+        let connected = self.nodes.get(addr).is_some_and(|socket| socket.readonly);
+        match sockets {
+            RoutingSockets::Connected => connected,
+            RoutingSockets::ReconnectExcept(excluded) => {
+                !excluded.iter().any(|failed| failed == addr)
+                    && (connected
+                        || self
+                            .replica_backoff
+                            .get(addr)
+                            .is_none_or(|backoff| backoff.retry_at <= now))
+            }
+        }
+    }
+
     /// Pick a replica for a given slot using the configured read routing
     /// strategy, filtering candidates before invoking the selector.
     fn pick_replica(&self, slot: u16, sockets: RoutingSockets<'_>) -> Option<RoutedNode> {
         let replicas = self.topology.replicas_for_slot(slot).unwrap_or(&[]);
         let now = Instant::now();
-        // A replica without a usable socket stays eligible -- execute
-        // reconnects it -- unless its last reconnect failed recently.
-        let is_eligible = |replica: &NodeAddr| {
-            let addr = replica.addr_string();
-            let connected = self.nodes.get(&addr).is_some_and(|socket| socket.readonly);
-            match sockets {
-                RoutingSockets::Connected => connected,
-                RoutingSockets::ReconnectExcept(excluded) => {
-                    !excluded.contains(&addr)
-                        && (connected
-                            || self
-                                .replica_backoff
-                                .get(&addr)
-                                .is_none_or(|backoff| backoff.retry_at <= now))
-                }
-            }
-        };
+        let is_eligible =
+            |replica: &NodeAddr| self.replica_eligible(&replica.addr_string(), sockets, now);
         let available = if replicas.iter().all(&is_eligible) {
             Cow::Borrowed(replicas)
         } else {
@@ -1578,6 +1598,10 @@ impl redis_tower::TransactionExecutor for ClusterConnection {
             .map_err(|error| RedisError::Redis(error.to_string()));
 
         async move {
+            watch_frames
+                .iter()
+                .chain(&command_frames)
+                .try_for_each(reject_nonzero_select)?;
             let slot = slot?;
             let mut node = self.transaction_node(slot)?;
             if let Err(error) = self.ensure_connection(&node, false).await {
@@ -1628,6 +1652,18 @@ impl<Cmd: Command + 'static> tower_service::Service<Cmd> for ClusterConnection {
 
     fn call(&mut self, cmd: Cmd) -> Self::Future {
         let cmd_frame = cmd.to_frame();
+        if let Err(error) = reject_nonzero_select(&cmd_frame) {
+            return Box::pin(async move { Err(error) });
+        }
+        // This future cannot borrow the connection to drive a fan-out. Never
+        // acknowledge a cluster-wide mutation after sending it to one node.
+        if node_scope::fan_out(&cmd_frame).is_some() {
+            return Box::pin(async {
+                Err(RedisError::Redis(
+                    "cluster: use ClusterConnection::execute for node-scoped commands".into(),
+                ))
+            });
+        }
         let route = match self.route_command(&cmd_frame, RoutingSockets::Connected) {
             Ok(route) => route,
             Err(error) => return Box::pin(async move { Err(error) }),

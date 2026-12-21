@@ -204,6 +204,103 @@ async fn dropped_channel_rechecks_topology_after_redirect_budget_is_spent() {
     assert_eq!(session.current_node().port, b.port);
 }
 
+#[tokio::test]
+async fn dropped_channel_retries_transient_rejection_with_a_bounded_budget() {
+    for persistent in [false, true] {
+        let cluster = Cluster::new();
+        let blocked = Arc::new(AtomicBool::new(false));
+        let handler: Handler = {
+            let blocked = blocked.clone();
+            Arc::new(move |request| {
+                (request.is(b"SSUBSCRIBE") && blocked.swap(persistent, Ordering::SeqCst))
+                    .then(|| Action::Reply(err("CLUSTERDOWN migrating")))
+            })
+        };
+        let a = fake_node(cluster.clone(), handler).await;
+        cluster.set(slots(vec![(0, 16383, a.port, vec![])]));
+        let client = MultiplexedClusterClient::builder(a.addr())
+            .pubsub_reconnect_config(
+                ReconnectConfig::default()
+                    .max_retries(1)
+                    .base_delay(Duration::from_millis(5)),
+            )
+            .connect()
+            .await
+            .unwrap();
+        let mut session = client.sharded_pubsub(&[CHANNEL]).await.unwrap();
+        blocked.store(true, Ordering::SeqCst);
+        a.push(sunsubscribe_push(CHANNEL));
+        if persistent {
+            let result = tokio::time::timeout(Duration::from_secs(3), session.next_message())
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, Err(RedisError::ReconnectFailed { attempts: 2, .. })),
+                "{result:?}"
+            );
+        } else {
+            tokio::spawn(publish_after_subscribe(
+                &a,
+                "SSUBSCRIBE",
+                3,
+                smessage("recovered"),
+            ));
+            expect_payload(&mut session, "recovered", "transient resubscribe").await;
+        }
+        assert_eq!(a.received("SSUBSCRIBE"), 3);
+    }
+}
+
+async fn recover_after_unreachable_redirect(disconnect: bool) {
+    let cluster = Cluster::new();
+    let parked = parked_socket();
+    let unavailable = parked.local_addr().unwrap().port();
+    let redirect = Arc::new(AtomicBool::new(false));
+    let handler: Handler = {
+        let redirect = redirect.clone();
+        Arc::new(move |request| {
+            (request.is(b"SSUBSCRIBE") && redirect.swap(false, Ordering::SeqCst)).then(|| {
+                let slot = slot_for_key(&request.args[1]);
+                Action::Reply(err(&format!("MOVED {slot} 127.0.0.1:{unavailable}")))
+            })
+        })
+    };
+    let a = fake_node(cluster.clone(), handler).await;
+    cluster.set(slots(vec![(0, 16383, a.port, vec![])]));
+    let client = MultiplexedClusterClient::builder(a.addr())
+        .reconnect_config(AutoPipelineReconnectConfig::new(
+            ReconnectConfig::default().connect_timeout(Duration::from_millis(500)),
+        ))
+        .connect()
+        .await
+        .unwrap();
+    let mut session = client.sharded_pubsub(&[CHANNEL]).await.unwrap();
+    redirect.store(true, Ordering::SeqCst);
+    if disconnect {
+        a.kill_connections();
+    } else {
+        a.push(sunsubscribe_push(CHANNEL));
+    }
+    tokio::spawn(publish_after_subscribe(
+        &a,
+        "SSUBSCRIBE",
+        3,
+        smessage("back"),
+    ));
+    expect_payload(&mut session, "back", "unreachable redirected node").await;
+    assert_eq!(session.current_node().port, a.port);
+}
+
+#[tokio::test]
+async fn dropped_channel_recovers_after_unreachable_redirect() {
+    recover_after_unreachable_redirect(false).await;
+}
+
+#[tokio::test]
+async fn sharded_replay_recovers_after_unreachable_redirect() {
+    recover_after_unreachable_redirect(true).await;
+}
+
 /// Redis drops a shard subscription with an unrequested `sunsubscribe` when
 /// the slot migrates away, leaving the socket open. The session used to
 /// discard it as a confirmation and wait on the old owner forever.
@@ -291,6 +388,90 @@ async fn sharded_session_survives_a_slow_hard_failover() {
     expect_payload(&mut session, "promoted", "hard failover").await;
     assert_eq!(session.current_node().port, b.port);
     failover.await.unwrap();
+}
+
+async fn assert_replay_refusal(sharded: bool) {
+    let cluster = Cluster::new();
+    let reject = Arc::new(AtomicBool::new(false));
+    let handler: Handler = {
+        let reject = reject.clone();
+        Arc::new(move |request| {
+            (reject.load(Ordering::SeqCst)
+                && (request.is(b"SUBSCRIBE") || request.is(b"SSUBSCRIBE")))
+            .then(|| Action::Reply(err("NOPERM denied")))
+        })
+    };
+    let a = fake_node(cluster.clone(), handler).await;
+    cluster.set(slots(vec![(0, 16383, a.port, vec![])]));
+    let client = MultiplexedClusterClient::builder(a.addr())
+        .pubsub_reconnect_config(ReconnectConfig::default().base_delay(Duration::from_millis(5)))
+        .connect()
+        .await
+        .unwrap();
+    let wait = async {
+        if sharded {
+            let mut session = client.sharded_pubsub(&[CHANNEL]).await.unwrap();
+            reject.store(true, Ordering::SeqCst);
+            a.kill_connections();
+            session.next_message().await
+        } else {
+            let mut session = client
+                .pubsub_on(NodeAddr::new("127.0.0.1", a.port))
+                .await
+                .unwrap();
+            session.subscribe(&[CHANNEL]).await.unwrap();
+            reject.store(true, Ordering::SeqCst);
+            a.kill_connections();
+            session.next_message().await
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(2), wait)
+        .await
+        .expect("a permanent replay refusal must end an unlimited reconnect loop");
+    assert!(
+        matches!(&result, Err(RedisError::Redis(msg)) if msg == "NOPERM denied"),
+        "{result:?}"
+    );
+    assert_eq!(
+        a.received(if sharded { "SSUBSCRIBE" } else { "SUBSCRIBE" }),
+        2
+    );
+}
+
+#[tokio::test]
+async fn regular_replay_refusal_surfaces_without_retrying() {
+    assert_replay_refusal(false).await;
+}
+
+#[tokio::test]
+async fn sharded_replay_refusal_surfaces_without_retrying() {
+    assert_replay_refusal(true).await;
+}
+
+#[tokio::test]
+async fn sharded_replay_retries_loading() {
+    let cluster = Cluster::new();
+    let loading = Arc::new(AtomicBool::new(false));
+    let handler: Handler = {
+        let loading = loading.clone();
+        Arc::new(move |request| {
+            (request.is(b"SSUBSCRIBE") && loading.swap(false, Ordering::SeqCst))
+                .then(|| Action::Reply(err("LOADING dataset")))
+        })
+    };
+    let a = fake_node(cluster.clone(), handler).await;
+    cluster.set(slots(vec![(0, 16383, a.port, vec![])]));
+    let client = MultiplexedClusterClient::connect(&a.addr()).await.unwrap();
+    let mut session = client.sharded_pubsub(&[CHANNEL]).await.unwrap();
+    loading.store(true, Ordering::SeqCst);
+    a.kill_connections();
+    tokio::spawn(publish_after_subscribe(
+        &a,
+        "SSUBSCRIBE",
+        3,
+        smessage("loaded"),
+    ));
+    expect_payload(&mut session, "loaded", "transient replay refusal").await;
 }
 
 /// A bounded `pubsub_reconnect_config` still ends the session.
@@ -403,15 +584,10 @@ async fn regular_session_survives_a_node_restart() {
         .unwrap();
     session.subscribe(&["news"]).await.unwrap();
 
-    drop(a);
-    let restarted = tokio::spawn({
-        let cluster = cluster.clone();
-        async move {
-            tokio::time::sleep(Duration::from_millis(2500)).await;
-            let a = fake_node_at(cluster, default_handler(), a_port).await;
-            publish_after_subscribe(&a, "SUBSCRIBE", 1, message("news", "back")).await;
-            a
-        }
+    let restarted = tokio::spawn(async move {
+        a.restart_after(Duration::from_millis(2500), 1).await;
+        publish_after_subscribe(&a, "SUBSCRIBE", 2, message("news", "back")).await;
+        a
     });
     let received = tokio::time::timeout(Duration::from_secs(10), session.next_message())
         .await
@@ -449,6 +625,37 @@ async fn regular_session_ends_when_its_node_leaves_the_topology() {
         error.to_string().contains("left the cluster topology"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn sharded_replay_bounds_repeated_redirects() {
+    let cluster = Cluster::new();
+    let redirect = Arc::new(AtomicBool::new(false));
+    let handler: Handler = {
+        let redirect = redirect.clone();
+        Arc::new(move |request| {
+            (request.is(b"SSUBSCRIBE") && redirect.load(Ordering::SeqCst)).then(|| {
+                let slot = slot_for_key(&request.args[1]);
+                Action::Reply(err(&format!("MOVED {slot} 127.0.0.1:{}", request.port)))
+            })
+        })
+    };
+    let a = fake_node(cluster.clone(), handler).await;
+    cluster.set(slots(vec![(0, 16383, a.port, vec![])]));
+    let client = MultiplexedClusterClient::builder(a.addr())
+        .max_redirects(1)
+        .pubsub_reconnect_config(ReconnectConfig::default().base_delay(Duration::from_millis(5)))
+        .connect()
+        .await
+        .unwrap();
+    let mut session = client.sharded_pubsub(&[CHANNEL]).await.unwrap();
+    redirect.store(true, Ordering::SeqCst);
+    a.kill_connections();
+    let result = tokio::time::timeout(Duration::from_secs(2), session.next_message())
+        .await
+        .expect("a redirect loop must not consume an unlimited reconnect budget");
+    assert!(matches!(result, Err(RedisError::Redis(ref msg)) if msg.starts_with("MOVED ")));
+    assert_eq!(a.received("SSUBSCRIBE"), 3);
 }
 
 /// The socket breaks and the cached topology still names the old owner, which

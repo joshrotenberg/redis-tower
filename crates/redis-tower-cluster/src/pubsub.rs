@@ -175,6 +175,12 @@ pub type BinaryShardedClusterPubSubConnection = NamedShardedClusterPubSubConnect
 /// moving to another node, whose keyspace notifications would differ. Redis
 /// Pub/Sub remains at-most-once: messages published while the socket is
 /// disconnected can be lost.
+///
+/// Retain the originating client for topology checks while reconnecting.
+/// By default, `next_message` and streams can wait indefinitely while the
+/// node remains listed but unreachable. Set a finite `max_retries` in
+/// [`pubsub_reconnect_config`](crate::MultiplexedClusterClientBuilder::pubsub_reconnect_config)
+/// to limit reconnect attempts.
 pub struct NamedClusterPubSubConnection<N> {
     connection: NamedPubSubConnection<N>,
     node: NodeAddr,
@@ -280,6 +286,9 @@ impl<N: PubSubName> NamedClusterPubSubConnection<N> {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     let error = single_attempt_error(error);
+                    if !retryable_reconnect(&error) {
+                        return Err(error);
+                    }
                     tracing::debug!(
                         node = %self.node,
                         attempt,
@@ -340,7 +349,10 @@ impl<N: PubSubName> NamedClusterPubSubConnection<N> {
 /// attempt, so a hard failover moves the session to the promoted replica;
 /// see
 /// [`pubsub_reconnect_config`](crate::MultiplexedClusterClientBuilder::pubsub_reconnect_config)
-/// for the retry budget. Delivery is at-most-once across the reconnect gap.
+/// for the retry budget. A transient resubscription or redirected dial
+/// failure consumes that same budget. Repeated MOVED replies are bounded by
+/// [`max_redirects`](crate::MultiplexedClusterClientBuilder::max_redirects).
+/// Delivery is at-most-once across the reconnect gap.
 ///
 /// [`next_message`](Self::next_message) is cancel-safe with respect to this
 /// recovery: a pending owner change, server drop, or reconnect interrupted by
@@ -365,6 +377,12 @@ pub struct NamedShardedClusterPubSubConnection<N> {
     dropped: Vec<N>,
     /// When the oldest entry in `dropped` was observed.
     dropped_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct RecoveryBudget {
+    failures: usize,
+    redirects: usize,
 }
 
 impl<N: PubSubName> NamedShardedClusterPubSubConnection<N> {
@@ -487,7 +505,8 @@ impl<N: PubSubName> NamedShardedClusterPubSubConnection<N> {
     pub async fn next_message(&mut self) -> Result<NamedPubSubMessage<N>, RedisError> {
         loop {
             if self.reconnect_pending {
-                self.reconnect_current_owner().await?;
+                self.reconnect_current_owner(&mut RecoveryBudget::default())
+                    .await?;
                 self.reconnect_pending = false;
                 continue;
             }
@@ -621,25 +640,85 @@ impl<N: PubSubName> NamedShardedClusterPubSubConnection<N> {
         if self.committed_owner().await? == self.node {
             return Ok(());
         }
-        self.reconnect_current_owner().await
+        self.reconnect_current_owner(&mut RecoveryBudget::default())
+            .await
+    }
+
+    /// A redirect changes the next owner. If connecting to that owner fails,
+    /// the caller handles the failure under the same recovery budget.
+    async fn follow_recovery_redirect(
+        &self,
+        from: &NodeAddr,
+        error: &RedisError,
+        budget: &mut RecoveryBudget,
+    ) -> Result<bool, RedisError> {
+        let Some((slot, address)) = moved_error(error) else {
+            return Ok(false);
+        };
+        if slot != self.slot {
+            return Err(RedisError::Redis(format!(
+                "cluster Pub/Sub received MOVED for slot {slot} while recovering slot {}",
+                self.slot
+            )));
+        }
+        if budget.redirects >= self.backend.max_redirects() {
+            return Ok(false);
+        }
+        let target = self.backend.remap_redirect(&address, from).await?;
+        self.backend.commit_moved(self.slot, target).await?;
+        budget.redirects += 1;
+        Ok(true)
+    }
+
+    /// Charge the failed step to the current recovery, including failures
+    /// after a successful socket replacement but before all channels are back.
+    fn count_retry(
+        &self,
+        budget: &mut RecoveryBudget,
+        error: RedisError,
+    ) -> Result<(), RedisError> {
+        let config = self.backend.pubsub_reconnect_config();
+        budget.failures = budget.failures.saturating_add(1);
+        if config
+            .max_retries
+            .is_some_and(|limit| budget.failures > limit)
+        {
+            return Err(RedisError::ReconnectFailed {
+                attempts: budget.failures,
+                last_error: Arc::new(error),
+            });
+        }
+        Ok(())
+    }
+
+    /// Retry transport and transient cluster failures against fresh topology.
+    /// This includes a failed dial while installing a MOVED target.
+    async fn retry_recovery(
+        &self,
+        budget: &mut RecoveryBudget,
+        error: RedisError,
+    ) -> Result<(), RedisError> {
+        if !retryable_reconnect(&error) {
+            return Err(error);
+        }
+        tracing::debug!(slot = self.slot, %error, "cluster Pub/Sub: refreshing after recovery failure");
+        self.count_retry(budget, error)?;
+        self.backend.await_refresh_since(Instant::now()).await
     }
 
     /// Move the tracked subscriptions to the slot's committed owner.
-    ///
-    /// Every failed attempt waits for a topology refresh before the next, so
-    /// an unreachable owner (killed, mid-failover) is replaced by the
-    /// promoted replica as soon as the cluster reports it. A MOVED reply to
-    /// the replayed SSUBSCRIBE is committed directly.
-    async fn reconnect_current_owner(&mut self) -> Result<(), RedisError> {
-        let config = self.backend.pubsub_reconnect_config().clone();
-        let mut attempt = 0usize;
-
+    /// Keep the same retry budget if a server-dropped subscription also
+    /// needs to be restored on the replacement connection.
+    async fn reconnect_current_owner(
+        &mut self,
+        budget: &mut RecoveryBudget,
+    ) -> Result<(), RedisError> {
         loop {
             let target = self.committed_owner().await?;
             let factory = self.backend.fixed_factory(target.clone());
-            let one_attempt = single_attempt(&config, attempt);
-
-            match self
+            let one_attempt =
+                single_attempt(self.backend.pubsub_reconnect_config(), budget.failures);
+            let error = match self
                 .connection
                 .reconnect_with_backoff(&factory, &one_attempt)
                 .await
@@ -648,87 +727,55 @@ impl<N: PubSubName> NamedShardedClusterPubSubConnection<N> {
                     self.node = target;
                     return Ok(());
                 }
-                Err(error) => {
-                    if let Some((slot, address)) = nested_moved_error(&error) {
-                        if slot != self.slot {
-                            return Err(RedisError::Redis(format!(
-                                "cluster Pub/Sub received MOVED for slot {slot} while reconnecting slot {}",
-                                self.slot
-                            )));
-                        }
-                        let target = self.backend.remap_redirect(&address, &target).await?;
-                        self.backend.commit_moved(self.slot, target).await?;
-                    } else {
-                        tracing::debug!(
-                            slot = self.slot,
-                            node = %target,
-                            attempt,
-                            error = %error,
-                            "cluster Pub/Sub: reconnect attempt failed; refreshing topology"
-                        );
-                        self.backend.await_refresh_since(Instant::now()).await?;
-                    }
-
-                    let attempts = attempt.saturating_add(1);
-                    if config
-                        .max_retries
-                        .is_some_and(|max_retries| attempt >= max_retries)
-                    {
-                        return Err(RedisError::ReconnectFailed {
-                            attempts,
-                            last_error: Arc::new(single_attempt_error(error)),
-                        });
-                    }
-                    attempt = attempts;
+                Err(error) => single_attempt_error(error),
+            };
+            let error = match self.follow_recovery_redirect(&target, &error, budget).await {
+                Ok(true) => {
+                    self.count_retry(budget, error)?;
+                    continue;
                 }
-            }
+                Ok(false) => error,
+                Err(failure) => failure,
+            };
+            self.retry_recovery(budget, error).await?;
         }
     }
 
-    /// Resubscribe channels the server dropped on its own.
-    ///
-    /// The drop means the slot left this node (migration or demotion) while
-    /// the socket stayed up. Wait for a refresh that started after the drop,
-    /// move to the committed owner if it changed, and subscribe the dropped
-    /// channels there, following MOVED if the refresh has not caught up.
+    /// Resubscribe channels dropped by the server, following a new owner
+    /// reported by discovery or an explicit MOVED.
     async fn resubscribe_dropped(&mut self) -> Result<(), RedisError> {
         let observed = *self.dropped_at.get_or_insert_with(Instant::now);
         self.backend.await_refresh_since(observed).await?;
-        let mut redirects = 0usize;
+        let mut budget = RecoveryBudget::default();
         loop {
             if self.reconnect_pending || self.committed_owner().await? != self.node {
-                self.reconnect_current_owner().await?;
+                self.reconnect_current_owner(&mut budget).await?;
                 self.reconnect_pending = false;
             }
             let dropped = self.dropped.clone();
             let names: Vec<&[u8]> = dropped.iter().map(PubSubName::name_bytes).collect();
-            match self.connection.ssubscribe_bytes(&names).await {
+            let error = match self.connection.ssubscribe_bytes(&names).await {
                 Ok(()) => {
                     self.dropped.clear();
                     self.dropped_at = None;
                     return Ok(());
                 }
-                Err(error) if reconnectable_stream_error(&error) => {
-                    self.reconnect_pending = true;
-                }
-                Err(error) => {
-                    let Some((slot, address)) = moved_error(&error) else {
-                        return Err(error);
-                    };
-                    if slot != self.slot {
-                        return Err(RedisError::Redis(format!(
-                            "cluster Pub/Sub received MOVED for slot {slot} while resubscribing slot {}",
-                            self.slot
-                        )));
-                    }
-                    if redirects >= self.backend.max_redirects() {
-                        return Err(error);
-                    }
-                    redirects += 1;
-                    let target = self.backend.remap_redirect(&address, &self.node).await?;
-                    self.backend.commit_moved(self.slot, target).await?;
-                }
+                Err(error) => error,
+            };
+            let error = match self
+                .follow_recovery_redirect(&self.node, &error, &mut budget)
+                .await
+            {
+                Ok(true) => continue,
+                Ok(false) => error,
+                Err(failure) => failure,
+            };
+            // A replacement waits under the configured backoff and replays
+            // confirmed subscriptions before retrying the missing channels.
+            if retryable_reconnect(&error) {
+                self.reconnect_pending = true;
             }
+            self.retry_recovery(&mut budget, error).await?;
         }
     }
 
@@ -763,6 +810,7 @@ impl<N: PubSubName> NamedShardedClusterPubSubConnection<N> {
 
 impl MultiplexedClusterClient {
     /// Open regular/pattern Pub/Sub preserving binary channel and pattern names.
+    /// Retain this client for reconnects, which retry without limit by default.
     pub async fn pubsub_on_bytes(
         &self,
         node: NodeAddr,
@@ -780,7 +828,9 @@ impl MultiplexedClusterClient {
     }
 
     /// Open a regular/pattern Pub/Sub connection pinned to an explicit current
-    /// cluster node.
+    /// cluster node. Retain this client for reconnects. The default policy
+    /// retries indefinitely while the node remains in the topology. See
+    /// [`NamedClusterPubSubConnection`] for how to limit attempts.
     pub async fn pubsub_on(&self, node: NodeAddr) -> Result<ClusterPubSubConnection, RedisError> {
         ClusterPubSubConnection::connect(self.pubsub_backend().await, node).await
     }
@@ -865,16 +915,24 @@ fn single_attempt(
     one_attempt
 }
 
-fn nested_moved_error(error: &RedisError) -> Option<(u16, String)> {
-    match error {
-        RedisError::ReconnectFailed { last_error, .. } => nested_moved_error(last_error),
-        _ => moved_error(error),
-    }
+// The default retry budget is unlimited. A transport failure or a temporary
+// cluster state can clear, but retrying a refused login or replay masks it.
+fn retryable_reconnect(error: &RedisError) -> bool {
+    reconnectable_stream_error(error)
+        || matches!(error, RedisError::ConnectTimeout)
+        || error.is_tryagain()
+        || error.is_clusterdown()
+        || error.is_loading()
+        || error.is_busy()
+        || error.is_readonly()
+        || error.is_ask()
+        || matches!(error, RedisError::Redis(message) if message.split(' ').next() == Some("MASTERDOWN"))
 }
 
 fn single_attempt_error(error: RedisError) -> RedisError {
     match error {
         RedisError::ReconnectFailed { last_error, .. } => Arc::try_unwrap(last_error)
+            .map(single_attempt_error)
             .unwrap_or_else(|shared| RedisError::Redis(shared.to_string())),
         other => other,
     }
@@ -892,6 +950,29 @@ mod tests {
         )));
         assert!(!reconnectable_stream_error(&error));
         assert!(reconnectable_stream_error(&RedisError::ConnectionClosed));
+    }
+
+    #[test]
+    fn reconnect_distinguishes_transient_failures_from_refusals() {
+        for message in [
+            "NOPERM denied",
+            "WRONGPASS invalid",
+            "NOAUTH required",
+            "ERR unknown command",
+        ] {
+            assert!(!retryable_reconnect(&RedisError::Redis(message.into())));
+        }
+        for message in [
+            "LOADING dataset",
+            "TRYAGAIN later",
+            "CLUSTERDOWN unavailable",
+            "MASTERDOWN link lost",
+            "ASK 42 127.0.0.1:7001",
+        ] {
+            assert!(retryable_reconnect(&RedisError::Redis(message.into())));
+        }
+        assert!(retryable_reconnect(&RedisError::ConnectTimeout));
+        assert!(retryable_reconnect(&RedisError::ConnectionClosed));
     }
 
     #[test]
