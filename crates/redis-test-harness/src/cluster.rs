@@ -50,8 +50,13 @@ const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_CLUSTER_NODE_TIMEOUT_MS: u64 = 1_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CLUSTER_BUS_PORT_OFFSET: u16 = 10_000;
-const AUTO_PORT_START: u16 = 18_000;
-const AUTO_PORT_SPAN: u16 = 24_000;
+// Keep both the client (19000..=21999) and bus (29000..=31999)
+// ranges below the default Linux ephemeral port floor of 32768. The
+// wrapper must bind its own listeners after our probes are released.
+const AUTO_PORT_START: u16 = 19_000;
+const AUTO_PORT_BLOCKS: u32 = 500;
+// Coprime to the block count so a full search visits every block.
+const AUTO_PORT_STEP: u32 = 17;
 const STARTUP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_CLEANUP_QUIET_PERIOD: Duration = Duration::from_millis(500);
 const STARTUP_CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -1528,13 +1533,18 @@ fn reserve_port_range(base_port: u16) -> Result<PortRangeLease> {
     })
 }
 
+fn automatic_base_port(pid: u32, offset: u32) -> u16 {
+    let block = (pid % AUTO_PORT_BLOCKS + offset % AUTO_PORT_BLOCKS) % AUTO_PORT_BLOCKS;
+    AUTO_PORT_START + block as u16 * NODE_COUNT as u16
+}
+
 fn find_and_reserve_port_range() -> Result<PortRangeLease> {
-    let process_offset = (std::process::id() % AUTO_PORT_SPAN as u32) as u16;
-    for _ in 0..AUTO_PORT_SPAN {
-        let next = NEXT_AUTO_PORT_OFFSET.fetch_add(17, Ordering::Relaxed);
-        let offset = ((u32::from(process_offset) + next % u32::from(AUTO_PORT_SPAN))
-            % u32::from(AUTO_PORT_SPAN)) as u16;
-        let candidate = AUTO_PORT_START + offset;
+    let pid = std::process::id();
+    for _ in 0..AUTO_PORT_BLOCKS {
+        // Advance on every probe so a busy first choice does not cause the
+        // next fixture to reuse this one's fallback immediately.
+        let offset = NEXT_AUTO_PORT_OFFSET.fetch_add(AUTO_PORT_STEP, Ordering::Relaxed);
+        let candidate = automatic_base_port(pid, offset);
         if let Ok(lease) = reserve_port_range(candidate) {
             return Ok(lease);
         }
@@ -1668,6 +1678,30 @@ mod tests {
         assert_eq!(builder.cluster_node_timeout_ms, 1_000);
         assert_eq!(builder.operation_timeout, Duration::from_secs(3));
         assert!(builder.base_port.is_none());
+    }
+
+    #[test]
+    fn automatic_port_blocks_avoid_fixed_and_ephemeral_ports() {
+        let fixed: HashSet<u16> = crate::port_ranges::FIXTURE_PORT_RANGES
+            .iter()
+            .flat_map(|range| range.start..range.start + range.len)
+            .collect();
+        let mut seen = HashSet::new();
+        for attempt in 0..AUTO_PORT_BLOCKS {
+            let base = automatic_base_port(u32::MAX, attempt * AUTO_PORT_STEP);
+            for port in fixture_ports(base).unwrap() {
+                assert!(
+                    port < 32_768,
+                    "automatic port {port} in default Linux ephemeral range"
+                );
+                assert!(
+                    !fixed.contains(&port),
+                    "automatic port {port} overlaps a fixed fixture"
+                );
+                assert!(seen.insert(port), "automatic blocks overlap at {port}");
+            }
+        }
+        assert_eq!(seen.len(), AUTO_PORT_BLOCKS as usize * NODE_COUNT * 2);
     }
 
     #[test]
