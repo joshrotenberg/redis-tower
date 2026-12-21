@@ -22339,13 +22339,18 @@
       "availability": {
         "disposition": "typed_builder",
         "api": [
-          "redis_tower_commands::ZRange"
+          "redis_tower_commands::ZRange",
+          "redis_tower_commands::ZRangeWithScores"
         ],
         "rationale": "A dedicated typed Command implementation is present.",
         "source_refs": [
           {
             "path": "crates/redis-tower-commands/src/sorted_sets.rs",
             "symbol": "ZRange"
+          },
+          {
+            "path": "crates/redis-tower-commands/src/sorted_sets.rs",
+            "symbol": "ZRangeWithScores"
           }
         ]
       },

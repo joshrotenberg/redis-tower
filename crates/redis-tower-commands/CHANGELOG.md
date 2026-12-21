@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ZRangeWithScores` for ascending rank ranges with member scores (#782)
 - `LPos::with_count`, returning an `LPosCount` command whose response is
   `Vec<i64>`, for `LPOS ... COUNT`. `LPos::count` remains, but its
   `Option<i64>` response cannot hold the list Redis returns, so its docs and

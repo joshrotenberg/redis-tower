@@ -123,6 +123,10 @@ fn withscores_reads_infinite_scores() {
         expected
     );
     assert_eq!(
+        parity(&ZRangeWithScores::new("zi", 0, -1), resp2, resp3),
+        expected
+    );
+    assert_eq!(
         parity(&ZRevRangeWithScores::new("zi", 0, -1), resp2, resp3),
         expected
     );
