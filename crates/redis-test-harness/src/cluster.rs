@@ -1706,13 +1706,26 @@ mod tests {
 
     #[test]
     fn process_port_leases_reject_overlap_until_drop() {
-        // Keep this range outside automatic allocation so parallel tests cannot
-        // claim it between the drop and re-acquisition assertions below.
-        let first = (53_000..=55_000)
+        // Use a range outside automatic allocation so other tests in this
+        // process cannot claim it between drop and the registry check.
+        let mut first = (53_000..=55_000)
             .step_by(17)
             .find_map(|base_port| reserve_port_range(base_port).ok())
             .expect("an explicit high-port fixture range should be available");
         let base_port = first.base_port();
+        let ports = fixture_ports(base_port).unwrap();
+        assert_eq!(ports.len(), NODE_COUNT * 2);
+        let check_reservations = |expected| {
+            let reserved = RESERVED_PORTS.get().unwrap().lock().unwrap();
+            for port in &ports {
+                assert_eq!(reserved.contains(port), expected, "port {port}");
+            }
+        };
+
+        // Startup releases the listeners before the child binds. The lease
+        // must still exclude overlapping client and bus ports at that point.
+        first.release_listeners();
+        check_reservations(true);
         assert!(matches!(
             reserve_port_range(base_port),
             Err(ClusterFixtureError::PortRangeUnavailable(port)) if port == base_port
@@ -1722,9 +1735,9 @@ mod tests {
             Err(ClusterFixtureError::PortRangeUnavailable(port)) if port == base_port + 1
         ));
 
+        // Another process can bind a released port at any time.
         drop(first);
-        let replacement = reserve_port_range(base_port).unwrap();
-        assert_eq!(replacement.base_port(), base_port);
+        check_reservations(false);
     }
 
     #[test]
