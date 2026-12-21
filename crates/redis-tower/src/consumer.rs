@@ -49,9 +49,11 @@
 //! # }
 //! ```
 
+use std::collections::HashMap;
+
 use bytes::Bytes;
 use redis_tower_commands::{CommandArg, XAck, XAutoClaim, XGroupCreate, XReadGroup};
-use redis_tower_core::{RedisConnection, RedisError};
+use redis_tower_core::{Command, Frame, RedisConnection, RedisError};
 
 /// A message received from a Redis stream.
 #[derive(Debug, Clone)]
@@ -107,8 +109,8 @@ impl Default for ConsumerConfig {
 
 /// A managed Redis Streams consumer that yields messages as a Rust [`Stream`](futures::Stream).
 ///
-/// On startup the consumer optionally creates the consumer group, drains
-/// pending entries (id `"0"`), and then enters a loop reading new entries
+/// On startup the consumer optionally creates the consumer group,
+/// pages through each stream's pending entries once, and then reads new entries
 /// (id `">"`). When `auto_ack` is enabled each message is acknowledged when
 /// the caller polls the stream again after receiving it. Dropping the stream
 /// before that next poll leaves the message pending.
@@ -147,8 +149,11 @@ impl StreamConsumer {
     ///
     /// 1. Creates the consumer group (if `create_group` is true), ignoring
     ///    "BUSYGROUP" errors when the group already exists.
-    /// 2. Optionally runs XAUTOCLAIM to reclaim idle messages.
-    /// 3. Drains all pending messages (id `"0"`) until none remain.
+    /// 2. Optionally runs XAUTOCLAIM to reclaim idle messages. With manual
+    ///    acknowledgements these are delivered during the pending pass.
+    /// 3. Reads pending history once, advancing by ID independently for each
+    ///    stream. Manual acknowledgements can be delayed without holding up new
+    ///    messages. Unacknowledged messages remain pending for the next startup.
     /// 4. Enters a loop reading new messages (id `">"`) with the configured
     ///    COUNT and BLOCK settings.
     /// 5. If `auto_ack` is true, sends XACK when the caller advances the
@@ -190,72 +195,50 @@ impl StreamConsumer {
                             &start,
                         )
                         .count(config.batch_size);
-                        let result = conn.execute(cmd).await?;
-
-                        for entry in result.entries {
-                            let msg = StreamMessage {
-                                stream: stream_key.clone().into_bytes(),
-                                id: entry.id.clone(),
-                                fields: entry.fields,
-                            };
-                            let ack_stream = stream_key.clone();
-                            let ack_id = msg.id.clone();
-                            yield msg;
-                            if config.auto_ack {
-                                let ack = XAck::new(&ack_stream, &group, &ack_id);
+                        let next = if config.auto_ack {
+                            let result = conn.execute(cmd).await?;
+                            for entry in result.entries {
+                                let id = entry.id;
+                                yield StreamMessage {
+                                    stream: stream_key.clone().into_bytes(),
+                                    id: id.clone(),
+                                    fields: entry.fields,
+                                };
+                                let ack = XAck::new(stream_key, &group, &id);
                                 conn.execute(ack).await?;
                             }
-                        }
+                            result.next_start_id
+                        } else {
+                            // Only the history read should fetch the body and
+                            // increment the delivery count for a manual ACK.
+                            conn.execute(ClaimPendingIds(cmd)).await?
+                        };
 
-                        // "0-0" means we have scanned everything.
-                        if result.next_start_id == "0-0" {
+                        if next == "0-0" {
                             break;
                         }
-                        start = result.next_start_id;
+                        start = next;
                     }
                 }
             }
 
-            // 3. Drain pending messages (id "0").
+            // Redis returns IDs strictly greater than the supplied history ID.
+            // Match by key, since replies may omit streams or use RESP3 maps.
+            let mut history = Some(HashMap::<Bytes, CommandArg>::new());
             loop {
-                let cmd = build_xreadgroup(&group, &consumer, &streams, "0", config.batch_size, None);
+                let cmd = build_xreadgroup(&group, &consumer, &streams, history.as_ref(), &config);
                 let response = conn.execute(cmd).await?;
-
-                let mut got_any = false;
-                for (stream_key, entries) in response {
-                    for entry in entries {
-                        got_any = true;
-                        let msg = StreamMessage {
-                            stream: stream_key.clone(),
-                            id: entry.id.clone(),
-                            fields: entry.fields,
-                        };
-                        let ack_stream = stream_key.clone();
-                        let ack_id = msg.id.clone();
-                        yield msg;
-                        if config.auto_ack {
-                            let ack = XAck::new(&ack_stream, &group, &ack_id);
-                            conn.execute(ack).await?;
+                if let Some(cursors) = &mut history {
+                    if response.iter().all(|(_, entries)| entries.is_empty()) {
+                        history = None;
+                        continue;
+                    }
+                    for (key, entries) in &response {
+                        if let Some(last) = entries.last() {
+                            cursors.insert(key.clone(), (&last.id).into());
                         }
                     }
                 }
-
-                if !got_any {
-                    break;
-                }
-            }
-
-            // 4. Main loop: read new messages (id ">").
-            loop {
-                let cmd = build_xreadgroup(
-                    &group,
-                    &consumer,
-                    &streams,
-                    ">",
-                    config.batch_size,
-                    config.block_ms,
-                );
-                let response = conn.execute(cmd).await?;
 
                 for (stream_key, entries) in response {
                     for entry in entries {
@@ -278,24 +261,190 @@ impl StreamConsumer {
     }
 }
 
-/// Build an XREADGROUP command for one or more streams with the given ID.
+// JUSTID changes the entry array from payloads to IDs. The startup scan
+// needs only the cursor, including on Redis 6.2 which omits deleted IDs.
+struct ClaimPendingIds(XAutoClaim);
+
+impl Command for ClaimPendingIds {
+    type Response = String;
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn to_frame(&self) -> Frame {
+        let Frame::Array(Some(mut args)) = self.0.to_frame() else {
+            unreachable!("XAUTOCLAIM is an array command");
+        };
+        args.push(redis_tower_protocol::helpers::bulk("JUSTID"));
+        Frame::Array(Some(args))
+    }
+
+    fn parse_response(&self, frame: Frame) -> Result<String, RedisError> {
+        if let Frame::Array(Some(items)) = &frame
+            && let [Frame::BulkString(Some(cursor)), Frame::Array(Some(_)), ..] = items.as_slice()
+            && let Ok(id) = std::str::from_utf8(cursor)
+        {
+            return Ok(id.to_owned());
+        }
+        Err(RedisError::UnexpectedResponse {
+            expected: "XAUTOCLAIM cursor and array of IDs",
+            actual: format!("{frame:?}"),
+        })
+    }
+}
+
+/// Only block once the pending pass has finished.
 fn build_xreadgroup(
     group: &CommandArg,
     consumer: &CommandArg,
     streams: &[CommandArg],
-    id: &str,
-    count: u64,
-    block_ms: Option<u64>,
+    history: Option<&HashMap<Bytes, CommandArg>>,
+    config: &ConsumerConfig,
 ) -> XReadGroup {
-    assert!(!streams.is_empty(), "at least one stream key is required");
-    let mut cmd = XReadGroup::new(group, consumer, &streams[0]);
-    for key in &streams[1..] {
-        cmd = cmd.stream(key, ">");
-    }
-    // Override all stream IDs to the desired value.
-    cmd = cmd.with_id(id).count(count);
-    if let Some(ms) = block_ms {
-        cmd = cmd.block(ms);
+    let (first, rest) = streams
+        .split_first()
+        .expect("at least one stream key is required");
+    let mut cmd = XReadGroup::new(group, consumer, first).count(config.batch_size);
+    if let Some(cursors) = history {
+        let cursor = |key: &CommandArg| {
+            cursors
+                .get(key.as_bytes())
+                .cloned()
+                .unwrap_or_else(|| CommandArg::from_static(b"0"))
+        };
+        cmd = cmd.with_id(cursor(first));
+        for key in rest {
+            cmd = cmd.stream(key, cursor(key));
+        }
+    } else {
+        for key in rest {
+            cmd = cmd.stream(key, ">");
+        }
+        if let Some(ms) = config.block_ms {
+            cmd = cmd.block(ms);
+        }
     }
     cmd
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use futures::{SinkExt, StreamExt};
+    use redis_tower_core::{RedisStream, RespCodec};
+    use redis_tower_protocol::helpers::{array, bulk};
+    use tokio_util::codec::Framed;
+
+    // Verify the cursor sent on every page, including an empty page for a
+    // stream whose last ID is larger than the other stream's remaining IDs.
+    async fn check_pending_pages(
+        keys: &[&str],
+        pages: &[&[(&str, &str)]],
+        auto_ack: bool,
+        claim: bool,
+    ) {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let conn = RedisConnection::from_stream(RedisStream::Unix(client));
+        let mut peer = Framed::new(server, RespCodec::new());
+        let consumer = StreamConsumer::new("g", "c", keys.iter().copied()).config(ConsumerConfig {
+            create_group: false,
+            batch_size: 1,
+            auto_ack,
+            claim_idle_ms: claim.then_some(100),
+            block_ms: None,
+        });
+        let mut stream = Box::pin(consumer.into_stream(conn));
+        let read = async {
+            for page in pages {
+                for &(key, id) in *page {
+                    let msg = stream.next().await.unwrap().unwrap();
+                    assert_eq!(msg.stream, key);
+                    assert_eq!(msg.id, id);
+                }
+            }
+        };
+        let serve = async {
+            if claim {
+                let cmd = peer.next().await.unwrap().unwrap();
+                assert_eq!(cmd.as_array().unwrap()[0].as_str(), Some("XAUTOCLAIM"));
+                assert_eq!(cmd.as_array().unwrap().last(), Some(&bulk("JUSTID")));
+                peer.send(array(vec![bulk("0-0"), array(vec![bulk("1-0")])]))
+                    .await
+                    .unwrap();
+            }
+            let mut ids = vec!["0"; keys.len()];
+            for (index, page) in pages.iter().enumerate() {
+                let request = peer.next().await.unwrap().unwrap();
+                let mut args = vec!["XREADGROUP", "GROUP", "g", "c", "COUNT", "1", "STREAMS"];
+                args.extend_from_slice(keys);
+                args.extend_from_slice(&ids);
+                assert_eq!(request, array(args.into_iter().map(bulk).collect()));
+                let mut reply = Vec::new();
+                for &(key, id) in *page {
+                    ids[keys.iter().position(|k| *k == key).unwrap()] = id;
+                    let entry = array(vec![bulk(id), array(vec![bulk("k"), bulk("v")])]);
+                    reply.push(array(vec![bulk(key), array(vec![entry])]));
+                }
+                peer.send(array(reply)).await.unwrap();
+                if page.is_empty() {
+                    ids.fill(">");
+                } else if auto_ack && index + 1 < pages.len() {
+                    for &(key, id) in *page {
+                        let ack = peer.next().await.unwrap().unwrap();
+                        assert_eq!(
+                            ack,
+                            array(vec![bulk("XACK"), bulk(key), bulk("g"), bulk(id)])
+                        );
+                        peer.send(Frame::Integer(1)).await.unwrap();
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(read, serve);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_drain_reaches_new_entries_with_or_without_ack() {
+        for auto_ack in [false, true] {
+            check_pending_pages(
+                &["a"],
+                &[&[("a", "1-0")], &[], &[("a", "2-0")]],
+                auto_ack,
+                false,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_ack_yields_claimed_entries_only_once() {
+        check_pending_pages(
+            &["a"],
+            &[&[("a", "1-0")], &[], &[("a", "2-0")]],
+            false,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pending_drain_has_independent_stream_cursors() {
+        check_pending_pages(
+            &["a", "b"],
+            &[
+                &[("b", "1-0"), ("a", "99-0")],
+                &[("b", "2-0")],
+                &[],
+                &[("a", "100-0")],
+            ],
+            false,
+            false,
+        )
+        .await;
+    }
 }
