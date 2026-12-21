@@ -117,10 +117,11 @@ use crate::caching::{
 use crate::connection::ReplicaRoutingOutcome;
 use crate::connection::{
     ClusterNodeConnector, MAX_REDIRECTS, ReadPreference, ReadRoutingStrategy, Redirect,
-    ReplicaRoutingAttempt, RoundRobinRouting, TRANSIENT_RETRY_BACKOFF, TransientError,
-    is_readonly_reply, parse_cluster_url, parse_redirect, parse_setup_ok, redis_error_from_reply,
-    reject_nonzero_select, remap_topology, remap_topology_with_map, replica_outcome_for_result,
-    replica_unavailable, resolve_redirect_addr, strict_replica_read_slot,
+    ReplicaBackoff, ReplicaRoutingAttempt, RoundRobinRouting, TRANSIENT_RETRY_BACKOFF,
+    TransientError, is_node_connection_error, is_readonly_reply, parse_cluster_url, parse_redirect,
+    parse_setup_ok, redis_error_from_reply, reject_nonzero_select, remap_topology,
+    remap_topology_with_map, replica_outcome_for_result, replica_unavailable,
+    resolve_redirect_addr, strict_replica_read_slot,
 };
 use crate::key_extractor;
 use crate::node_scope::{self, FanOut, NodeTargets};
@@ -210,11 +211,12 @@ impl NodeMetricLabel<'_> {
     }
 }
 
-/// Coordinates background topology refreshes: single-flight (only one at a
-/// time) and rate-limited (at most one per `min_interval`).
+/// Coordinates single-flight topology refreshes. Proof of stale routing
+/// can bypass the ordinary interval but has its own shorter cooldown.
 pub(crate) struct RefreshGate {
     in_flight: AtomicBool,
     last_start: Mutex<Option<Instant>>,
+    last_urgent_start: Mutex<Option<Instant>>,
     /// Start time of the newest refresh that has finished, successfully or
     /// not. A caller holding stale-topology evidence from time `t` waits for a
     /// refresh that started at or after `t`; see
@@ -270,6 +272,7 @@ impl RefreshGate {
         Self {
             in_flight: AtomicBool::new(false),
             last_start: Mutex::new(None),
+            last_urgent_start: Mutex::new(None),
             last_finished_start: Mutex::new(None),
             min_interval,
             idle: Notify::new(),
@@ -285,10 +288,26 @@ impl RefreshGate {
         self.begin(true)
     }
 
-    /// Like [`try_begin`](Self::try_begin), but ignores the rate limit. Still
-    /// single-flight: `None` means a refresh is already running.
-    fn try_begin_unthrottled(self: &Arc<Self>) -> Option<RefreshPermit> {
-        self.begin(false)
+    /// The first READONLY can follow an ordinary refresh immediately. If
+    /// the same owner keeps rejecting writes, bound the aggregate refresh
+    /// rate across callers and tell waiters how long to defer their retry.
+    fn try_begin_urgent(self: &Arc<Self>) -> Result<Option<RefreshPermit>, Duration> {
+        const MIN_INTERVAL: Duration = Duration::from_millis(100);
+        let mut last = self.last_urgent_start.lock().unwrap();
+        if self.in_flight.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if let Some(start) = *last
+            && let Some(delay) = MIN_INTERVAL.checked_sub(start.elapsed())
+            && !delay.is_zero()
+        {
+            return Err(delay);
+        }
+        let permit = self.begin(false);
+        if let Some(permit) = &permit {
+            *last = Some(permit.started);
+        }
+        Ok(permit)
     }
 
     fn begin(self: &Arc<Self>, throttled: bool) -> Option<RefreshPermit> {
@@ -369,8 +388,14 @@ async fn await_refresh_since(
             let Some(client) = client() else {
                 return false;
             };
-            if let Some(permit) = gate.try_begin_unthrottled() {
-                client.spawn_refresh(permit);
+            match gate.try_begin_urgent() {
+                Ok(Some(permit)) => client.spawn_refresh(permit),
+                Ok(None) => {}
+                Err(delay) => {
+                    drop(client);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
             }
         }
         gate.wait_until_idle().await;
@@ -425,6 +450,9 @@ struct Inner {
     topology_changes: TopologyChangeTracker,
     masters: HashMap<String, AutoPipelineService>,
     replicas: HashMap<String, AutoPipelineService>,
+    /// Only suppress speculative repairs. Redirects and explicit refreshes
+    /// must remain free to rediscover promoted replicas immediately.
+    replica_backoff: HashMap<String, ReplicaBackoff>,
     /// Master that serves keyless commands. Re-pointed on every topology
     /// commit; see [`Inner::default_master`].
     default_node: String,
@@ -1239,6 +1267,7 @@ impl MultiplexedClusterClient {
                 topology_changes: TopologyChangeTracker::new(),
                 masters,
                 replicas,
+                replica_backoff: HashMap::new(),
                 default_node,
                 seed_addr: seed_addr.to_string(),
                 host_override,
@@ -2020,7 +2049,7 @@ impl MultiplexedClusterClient {
         if cache_error_requires_node_loss(error) {
             self.notify_cache_node_loss(addr);
         }
-        if error.is_connection_error() {
+        if is_node_connection_error(error) {
             self.trigger_refresh();
         }
     }
@@ -2303,7 +2332,15 @@ impl MultiplexedClusterClient {
                     to_drain.push(old);
                 }
             }
+            inner
+                .replica_backoff
+                .retain(|addr, _| replica_desired.contains(addr));
+            for addr in &replica_diff.to_build {
+                let backoff = ReplicaBackoff::failed(inner.replica_backoff.get(addr));
+                inner.replica_backoff.insert(addr.clone(), backoff);
+            }
             for (addr, svc) in built_replicas {
+                inner.replica_backoff.remove(&addr);
                 if let Some(old) = inner.replicas.insert(addr, svc) {
                     to_drain.push(old);
                 }
@@ -3014,10 +3051,15 @@ fn replica_needs_rebuild(inner: &Inner, slot: u16) -> bool {
         .unwrap_or(&[])
         .iter()
         .any(|replica| {
+            let addr = replica.addr_string();
             inner
                 .replicas
-                .get(&replica.addr_string())
+                .get(&addr)
                 .is_none_or(|service| !service.is_alive())
+                && inner
+                    .replica_backoff
+                    .get(&addr)
+                    .is_none_or(|failure| failure.retry_at <= Instant::now())
         })
 }
 
@@ -3389,18 +3431,22 @@ mod diff_tests {
     }
 
     #[test]
-    fn unthrottled_claim_ignores_the_rate_limit_but_stays_single_flight() {
+    fn urgent_refresh_bypasses_only_the_ordinary_interval_and_stays_single_flight() {
         let gate = Arc::new(RefreshGate::new(Duration::from_secs(60)));
         drop(gate.try_begin().unwrap());
         assert!(gate.try_begin().is_none(), "rate limited");
         let permit = gate
-            .try_begin_unthrottled()
-            .expect("stale-topology evidence bypasses the rate limit");
+            .try_begin_urgent()
+            .expect("first urgent refresh")
+            .expect("stale-topology evidence bypasses the ordinary interval");
         assert!(
-            gate.try_begin_unthrottled().is_none(),
+            matches!(gate.try_begin_urgent(), Ok(None)),
             "still single-flight"
         );
         drop(permit);
+        assert!(matches!(gate.try_begin_urgent(), Err(delay) if !delay.is_zero()));
+        *gate.last_urgent_start.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        assert!(matches!(gate.try_begin_urgent(), Ok(Some(_))));
     }
 
     #[test]
@@ -4177,6 +4223,7 @@ mod observability_tests {
                 topology_changes: TopologyChangeTracker::new(),
                 masters,
                 replicas: HashMap::new(),
+                replica_backoff: HashMap::new(),
                 seed_addr: default_node.clone(),
                 default_node,
                 host_override: None,

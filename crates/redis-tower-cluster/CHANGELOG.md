@@ -33,6 +33,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- stop routing replica reads to a promoted node after `MOVED` and recover
+  replica routing on other slots once discovery confirms the promotion
+- report confirmed text shard subscriptions after a failed resubscribe
+- space repeated urgent topology refreshes at least 100 ms apart across
+  multiplexed callers when a master keeps rejecting writes with `READONLY`
+- recover a failed master connection before dispatch by asking surviving
+  nodes for a new owner. Direct commands and transactions never replay a
+  write after losing its reply
+- back off speculative repairs of a missing replica for up to five seconds
+  per address. Explicit refresh and redirect handling remain available
+- keep a cancelled shard unsubscribe out of reconnect replay even when
+  the acknowledgement arrives late
 - resubscribe a sharded Pub/Sub session on the slot's new owner when the old
   owner drops the subscription itself (slot migration, graceful failover). The
   socket stays open in that case, so the session previously went silent

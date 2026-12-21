@@ -4,6 +4,7 @@
 mod fake_cluster;
 
 use fake_cluster::*;
+use redis_tower::auto_pipeline::AutoPipelineReconnectConfig;
 use redis_tower::reconnect::ReconnectConfig;
 use redis_tower_cluster::{MultiplexedClusterClient, NodeAddr, slot_for_key};
 use redis_tower_core::{Frame, RedisError};
@@ -68,6 +69,141 @@ async fn expect_payload(
     assert_eq!(message.payload.as_ref(), payload.as_bytes(), "{scenario}");
 }
 
+#[tokio::test]
+async fn cancelled_shard_unsubscribe_does_not_rejoin_on_a_late_ack() {
+    const KEEP: &str = "{s}keep";
+    let cluster = Cluster::new();
+    let written = Arc::new(tokio::sync::Notify::new());
+    let received = written.clone();
+    let node = fake_node(
+        cluster.clone(),
+        Arc::new(move |request| {
+            request.is(b"SUNSUBSCRIBE").then(|| {
+                received.notify_one();
+                Action::Replies(Vec::new())
+            })
+        }),
+    )
+    .await;
+    cluster.set(slots(vec![(0, 16383, node.port, vec![])]));
+    let client = MultiplexedClusterClient::connect(&node.addr())
+        .await
+        .unwrap();
+    let mut session = client.sharded_pubsub(&[CHANNEL, KEEP]).await.unwrap();
+    tokio::select! {
+        result = session.sunsubscribe(&[CHANNEL]) => panic!("unexpected result: {result:?}"),
+        _ = written.notified() => {}
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("unsubscribe never arrived"),
+    }
+    assert!(!session.subscriptions().shard_channels.contains(CHANNEL));
+    node.push(sunsubscribe_push(CHANNEL));
+    node.push(Frame::Array(Some(vec![
+        bulk("smessage"),
+        bulk(KEEP),
+        bulk("retained"),
+    ])));
+    expect_payload(&mut session, "retained", "late ack").await;
+    assert_eq!(node.received("SSUBSCRIBE"), 1);
+    assert!(!session.subscriptions().shard_channels.contains(CHANNEL));
+    assert!(session.subscriptions().shard_channels.contains(KEEP));
+}
+
+#[tokio::test]
+async fn rejected_shard_unsubscribe_keeps_the_subscription() {
+    let cluster = Cluster::new();
+    let node = fake_node(
+        cluster.clone(),
+        Arc::new(|request| {
+            request
+                .is(b"SUNSUBSCRIBE")
+                .then(|| Action::Reply(err("NOPERM denied")))
+        }),
+    )
+    .await;
+    cluster.set(slots(vec![(0, 16383, node.port, vec![])]));
+    let client = MultiplexedClusterClient::connect(&node.addr())
+        .await
+        .unwrap();
+    let mut session = client.sharded_pubsub(&[CHANNEL]).await.unwrap();
+    assert!(session.unsubscribe(&["{other}key"]).await.is_err());
+    assert_eq!(node.received("SUNSUBSCRIBE"), 0);
+    assert!(session.subscriptions().shard_channels.contains(CHANNEL));
+    assert!(session.unsubscribe(&[]).await.is_err());
+    assert_eq!(node.received("SUNSUBSCRIBE"), 1);
+    assert!(session.subscriptions().shard_channels.contains(CHANNEL));
+}
+
+#[tokio::test]
+async fn text_subscriptions_follow_a_dropped_channel_through_recovery_failure() {
+    let cluster = Cluster::new();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let deny = refuse.clone();
+    let node = fake_node(
+        cluster.clone(),
+        Arc::new(move |request| {
+            (request.is(b"SSUBSCRIBE") && deny.load(Ordering::SeqCst))
+                .then(|| Action::Reply(err("NOPERM denied")))
+        }),
+    )
+    .await;
+    cluster.set(slots(vec![(0, 16383, node.port, vec![])]));
+    let client = MultiplexedClusterClient::connect(&node.addr())
+        .await
+        .unwrap();
+    let mut session = client.sharded_pubsub(&[CHANNEL]).await.unwrap();
+    assert!(session.subscriptions().shard_channels.contains(CHANNEL));
+    refuse.store(true, Ordering::SeqCst);
+    node.push(sunsubscribe_push(CHANNEL));
+    let result = tokio::time::timeout(Duration::from_secs(3), session.next_message())
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(RedisError::Redis(ref msg)) if msg.contains("NOPERM")));
+    assert!(session.subscriptions().shard_channels.is_empty());
+
+    refuse.store(false, Ordering::SeqCst);
+    tokio::spawn(publish_after_subscribe(
+        &node,
+        "SSUBSCRIBE",
+        3,
+        smessage("resumed"),
+    ));
+    expect_payload(&mut session, "resumed", "recovery after refusal").await;
+    assert!(session.subscriptions().shard_channels.contains(CHANNEL));
+}
+
+#[tokio::test]
+async fn dropped_channel_rechecks_topology_after_redirect_budget_is_spent() {
+    let cluster = Cluster::new();
+    let owner = Arc::new(AtomicU16::new(0));
+    let a = fake_node(cluster.clone(), shard_owner_handler(owner.clone())).await;
+    let b = fake_node(cluster.clone(), shard_owner_handler(owner.clone())).await;
+    owner.store(a.port, Ordering::SeqCst);
+    cluster.set(slots(vec![(0, 16383, a.port, vec![])]));
+    let client = MultiplexedClusterClient::builder(a.addr())
+        .max_redirects(0)
+        .connect()
+        .await
+        .unwrap();
+    let mut session = client.sharded_pubsub(&[CHANNEL]).await.unwrap();
+
+    owner.store(b.port, Ordering::SeqCst);
+    a.push(sunsubscribe_push(CHANNEL));
+    let result = tokio::time::timeout(Duration::from_secs(3), session.next_message())
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(RedisError::Redis(ref msg)) if msg.starts_with("MOVED ")));
+    assert_eq!(b.received("SSUBSCRIBE"), 0);
+    cluster.set(slots(vec![(0, 16383, b.port, vec![])]));
+    tokio::spawn(publish_after_subscribe(
+        &b,
+        "SSUBSCRIBE",
+        1,
+        smessage("new owner"),
+    ));
+    expect_payload(&mut session, "new owner", "retry after MOVED").await;
+    assert_eq!(session.current_node().port, b.port);
+}
+
 /// Redis drops a shard subscription with an unrequested `sunsubscribe` when
 /// the slot migrates away, leaving the socket open. The session used to
 /// discard it as a confirmation and wait on the old owner forever.
@@ -119,7 +255,19 @@ async fn sharded_session_survives_a_slow_hard_failover() {
     let b = fake_node(cluster.clone(), shard_owner_handler(owner.clone())).await;
     owner.store(a.port, Ordering::SeqCst);
     cluster.set(slots(vec![(0, 16383, a.port, vec![b.port])]));
-    let client = MultiplexedClusterClient::connect(&a.addr()).await.unwrap();
+    // Keep the default Pub/Sub policy derived from a bounded node policy.
+    // Two consecutive jittered waits can otherwise exceed the test's 10 s
+    // timeout: one before discovery and one before the promoted node dial.
+    let client = MultiplexedClusterClient::builder(a.addr())
+        .reconnect_config(AutoPipelineReconnectConfig::new(
+            ReconnectConfig::default()
+                .max_retries(3)
+                .max_delay(Duration::from_millis(250))
+                .jitter(false),
+        ))
+        .connect()
+        .await
+        .unwrap();
     let mut session = client.sharded_pubsub(&[CHANNEL]).await.unwrap();
 
     drop(a);

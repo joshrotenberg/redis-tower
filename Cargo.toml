@@ -81,6 +81,7 @@ redis = { version = "=1.7.0", default-features = false, features = ["tokio-comp"
 # Hashing
 sha1 = "0.10"
 hex = "0.4"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

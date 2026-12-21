@@ -118,6 +118,20 @@ pub(crate) fn replica_outcome_for_result<T>(
     }
 }
 
+struct ReplicaRefresh {
+    /// Protect the just-observed MOVED against one stale discovery reply.
+    moved_slot: Option<u16>,
+    retry_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum RoutingSockets<'a> {
+    /// Tower's Service::call cannot open a replacement socket.
+    Connected,
+    /// Async execute can reconnect a node unless this command already tried it.
+    ReconnectExcept(&'a [String]),
+}
+
 struct RoutedNode {
     addr: String,
     replica: Option<NodeAddr>,
@@ -162,9 +176,22 @@ const REPLICA_RECONNECT_MAX_BACKOFF: std::time::Duration = std::time::Duration::
 
 /// A replica whose last reconnect attempt failed: routing skips it until
 /// `retry_at`.
-struct ReplicaBackoff {
-    retry_at: Instant,
+pub(crate) struct ReplicaBackoff {
+    pub(crate) retry_at: Instant,
     failures: u32,
+}
+
+impl ReplicaBackoff {
+    pub(crate) fn failed(previous: Option<&Self>) -> Self {
+        let failures = previous.map_or(1, |backoff| backoff.failures.saturating_add(1));
+        let delay = REPLICA_RECONNECT_BACKOFF
+            .saturating_mul(1u32 << failures.saturating_sub(1).min(16))
+            .min(REPLICA_RECONNECT_MAX_BACKOFF);
+        Self {
+            retry_at: Instant::now() + delay,
+            failures,
+        }
+    }
 }
 
 /// Maximum number of redirects to follow before giving up.
@@ -238,6 +265,11 @@ pub struct ClusterConnection {
     /// routing picks it, so one dropped reply does not disable replica reads
     /// for its slots.
     replica_backoff: HashMap<String, ReplicaBackoff>,
+    /// Bound discovery traffic while a failed master remains in CLUSTER SLOTS.
+    last_master_repair: Option<Instant>,
+    /// A MOVED promoted a known replica. Recheck its slot before the next
+    /// replica read, with a separate retry deadline if discovery fails.
+    replica_refresh: Option<ReplicaRefresh>,
     /// Host override for Docker/proxy environments.
     host_override: Option<String>,
     /// Per-address mapping for NAT/Kubernetes environments.
@@ -443,9 +475,9 @@ impl Redirect {
 /// not know its own endpoint: a single-node cluster, or
 /// `cluster-preferred-endpoint-type unknown-endpoint`.
 pub(crate) fn resolve_redirect_addr(addr: &str, from: &str) -> String {
-    match addr.strip_prefix(':') {
-        Some(port) => format!("{}:{port}", host_of(from)),
-        None => addr.to_string(),
+    match addr.rsplit_once(':') {
+        Some(("", port)) if port.parse::<u16>().is_ok() => format!("{}:{port}", host_of(from)),
+        _ => addr.to_string(),
     }
 }
 
@@ -458,6 +490,8 @@ impl ClusterConnection {
             default_node: String::new(),
             seed_addr: String::new(),
             replica_backoff: HashMap::new(),
+            last_master_repair: None,
+            replica_refresh: None,
             host_override: None,
             address_map: None,
             read_preference: ReadPreference::Master,
@@ -665,6 +699,8 @@ impl ClusterConnection {
             default_node,
             seed_addr: seed_addr.to_string(),
             replica_backoff: HashMap::new(),
+            last_master_repair: None,
+            replica_refresh: None,
             host_override,
             address_map,
             read_preference,
@@ -742,8 +778,19 @@ impl ClusterConnection {
             let reply = self.execute_fan_out(&cmd_frame, fan_out).await?;
             return cmd.parse_response(reply);
         }
+        if let Some(pending) = &mut self.replica_refresh
+            && Instant::now() >= pending.retry_at
+            && key_extractor::is_readonly_command(&cmd_frame)
+        {
+            // Retry even after cancellation. Only the first verification
+            // favors MOVED over discovery. A second failover can make the
+            // local patch stale without another write to trigger MOVED.
+            pending.retry_at = Instant::now() + std::time::Duration::from_secs(1);
+            let moved_slot = pending.moved_slot.take();
+            let _ = self.refresh_nodes(None, moved_slot).await;
+        }
         let strict_replica_slot = strict_replica_read_slot(self.read_preference, &cmd_frame);
-        let initial_route = self.route_command(&cmd_frame)?;
+        let initial_route = self.route_command(&cmd_frame, RoutingSockets::ReconnectExcept(&[]))?;
 
         let mut target_node = initial_route.addr;
         let mut target_replica = initial_route.replica;
@@ -767,6 +814,18 @@ impl ClusterConnection {
                 .await
             {
                 if target_replica.is_none() {
+                    // No bytes have been sent. Never redirect an ASK target.
+                    if followups_used == 0
+                        && self.max_redirects > 0
+                        && is_node_connection_error(&error)
+                    {
+                        let slot = key_extractor::extract_key(&cmd_frame).map(slot_for_key);
+                        if let Some(owner) = self.repair_master(slot, &target_node).await {
+                            target_node = owner;
+                            followups_used += 1;
+                            continue;
+                        }
+                    }
                     return Err(error);
                 }
                 // Back this replica off and route again: another replica,
@@ -781,7 +840,10 @@ impl ClusterConnection {
                 self.note_replica_reconnect_failure(&target_node);
                 failed_replicas.push(target_node.clone());
                 drop(attempt);
-                let route = self.route_command_excluding(&cmd_frame, &failed_replicas)?;
+                let route = self.route_command(
+                    &cmd_frame,
+                    RoutingSockets::ReconnectExcept(&failed_replicas),
+                )?;
                 target_node = route.addr;
                 target_replica = route.replica;
                 continue;
@@ -831,7 +893,8 @@ impl ClusterConnection {
                     }
                     followups_used += 1;
                     let addr = self.remap_addr(&addr);
-                    self.ensure_connection(&addr, false).await?;
+                    // Patch synchronously. The next iteration opens the
+                    // master socket, which can fail or be cancelled.
                     self.update_slot_owner(slot, &addr);
                     target_node = addr;
                     target_replica = None;
@@ -867,8 +930,10 @@ impl ClusterConnection {
                             // The cluster view may be stale (election / moved
                             // slots); refresh best-effort and re-route the key.
                             let _ = self.refresh_topology().await;
-                            let route =
-                                self.route_command_excluding(&cmd_frame, &failed_replicas)?;
+                            let route = self.route_command(
+                                &cmd_frame,
+                                RoutingSockets::ReconnectExcept(&failed_replicas),
+                            )?;
                             target_node = route.addr;
                             target_replica = route.replica;
                             send_asking = false;
@@ -893,7 +958,10 @@ impl ClusterConnection {
                         if let Err(error) = self.refresh_topology().await {
                             tracing::debug!(%error, "cluster: refresh after READONLY failed");
                         }
-                        let route = self.route_command_excluding(&cmd_frame, &failed_replicas)?;
+                        let route = self.route_command(
+                            &cmd_frame,
+                            RoutingSockets::ReconnectExcept(&failed_replicas),
+                        )?;
                         if route.addr == target_node {
                             // The refresh has not observed the promotion yet.
                             tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
@@ -1003,7 +1071,14 @@ impl ClusterConnection {
             {
                 tracing::debug!(%error, "cluster: refresh during node-scoped retry failed");
             }
-            if !demoted {
+            // Avoid spending every retry on the same demoted master
+            // before the promotion becomes visible in CLUSTER SLOTS.
+            if !demoted
+                || self.topology.master_addrs().iter().any(|owner| {
+                    let addr = owner.addr_string();
+                    retry.iter().any(|(node, _)| *node == addr)
+                })
+            {
                 tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
             }
         }
@@ -1084,16 +1159,10 @@ impl ClusterConnection {
 
     /// Determine which node should handle a command based on its key
     /// and read preference.
-    fn route_command(&self, frame: &Frame) -> Result<RoutedNode, RedisError> {
-        self.route_command_excluding(frame, &[])
-    }
-
-    /// [`route_command`](Self::route_command), never picking a replica in
-    /// `excluded`.
-    fn route_command_excluding(
+    fn route_command(
         &self,
         frame: &Frame,
-        excluded: &[String],
+        sockets: RoutingSockets<'_>,
     ) -> Result<RoutedNode, RedisError> {
         if let Some(key) = key_extractor::extract_key(frame) {
             let slot = slot_for_key(key);
@@ -1102,7 +1171,7 @@ impl ClusterConnection {
             if self.read_preference != ReadPreference::Master
                 && key_extractor::is_readonly_command(frame)
             {
-                if let Some(route) = self.pick_replica(slot, excluded) {
+                if let Some(route) = self.pick_replica(slot, sockets) {
                     return Ok(route);
                 }
                 if self.read_preference == ReadPreference::Replica {
@@ -1111,15 +1180,18 @@ impl ClusterConnection {
                 // PreferReplica falls through to master.
             }
 
-            // Route to the owner even when its socket is gone: execute
-            // reconnects it lazily. Falling back to the default node would
-            // cost a MOVED round trip, and fail outright with
-            // `max_redirects(0)`.
-            if let Some(addr) = self.topology.master_for_slot(slot) {
-                return Ok(RoutedNode {
-                    addr: addr.addr_string(),
-                    replica: None,
-                });
+            // Async execute reconnects the owner lazily. Synchronous
+            // Service routing retains its connected default-node fallback.
+            if let Some(owner) = self.topology.master_for_slot(slot) {
+                let addr = owner.addr_string();
+                if matches!(sockets, RoutingSockets::ReconnectExcept(_))
+                    || self.nodes.get(&addr).is_some_and(|socket| !socket.readonly)
+                {
+                    return Ok(RoutedNode {
+                        addr,
+                        replica: None,
+                    });
+                }
             }
         }
         Ok(RoutedNode {
@@ -1128,21 +1200,47 @@ impl ClusterConnection {
         })
     }
 
+    /// A dead master cannot reply MOVED. Discover a replacement before
+    /// dispatch, excluding the endpoint whose connection just failed.
+    async fn repair_master(&mut self, slot: Option<u16>, failed: &str) -> Option<String> {
+        if self
+            .last_master_repair
+            .is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(1))
+        {
+            return None;
+        }
+        self.last_master_repair = Some(Instant::now());
+        self.refresh_nodes(Some(failed), None).await.ok()?;
+        let owner = self.transaction_node(slot).ok()?;
+        (owner != failed
+            && self
+                .nodes
+                .get(&owner)
+                .is_some_and(|socket| !socket.readonly))
+        .then_some(owner)
+    }
+
     /// Pick a replica for a given slot using the configured read routing
-    /// strategy, skipping `excluded`.
-    fn pick_replica(&self, slot: u16, excluded: &[String]) -> Option<RoutedNode> {
+    /// strategy, filtering candidates before invoking the selector.
+    fn pick_replica(&self, slot: u16, sockets: RoutingSockets<'_>) -> Option<RoutedNode> {
         let replicas = self.topology.replicas_for_slot(slot).unwrap_or(&[]);
         let now = Instant::now();
         // A replica without a usable socket stays eligible -- execute
         // reconnects it -- unless its last reconnect failed recently.
         let is_eligible = |replica: &NodeAddr| {
             let addr = replica.addr_string();
-            !excluded.contains(&addr)
-                && (self.nodes.get(&addr).is_some_and(|socket| socket.readonly)
-                    || self
-                        .replica_backoff
-                        .get(&addr)
-                        .is_none_or(|backoff| backoff.retry_at <= now))
+            let connected = self.nodes.get(&addr).is_some_and(|socket| socket.readonly);
+            match sockets {
+                RoutingSockets::Connected => connected,
+                RoutingSockets::ReconnectExcept(excluded) => {
+                    !excluded.contains(&addr)
+                        && (connected
+                            || self
+                                .replica_backoff
+                                .get(&addr)
+                                .is_none_or(|backoff| backoff.retry_at <= now))
+                }
+            }
         };
         let available = if replicas.iter().all(&is_eligible) {
             Cow::Borrowed(replicas)
@@ -1166,20 +1264,8 @@ impl ClusterConnection {
 
     /// Record a failed replica reconnect, growing its routing backoff.
     fn note_replica_reconnect_failure(&mut self, addr: &str) {
-        let failures = self
-            .replica_backoff
-            .get(addr)
-            .map_or(1, |backoff| backoff.failures.saturating_add(1));
-        let delay = REPLICA_RECONNECT_BACKOFF
-            .saturating_mul(1u32 << failures.saturating_sub(1).min(16))
-            .min(REPLICA_RECONNECT_MAX_BACKOFF);
-        self.replica_backoff.insert(
-            addr.to_string(),
-            ReplicaBackoff {
-                retry_at: Instant::now() + delay,
-                failures,
-            },
-        );
+        let backoff = ReplicaBackoff::failed(self.replica_backoff.get(addr));
+        self.replica_backoff.insert(addr.to_string(), backoff);
     }
 
     /// Remap an address using the address map or host override.
@@ -1240,13 +1326,21 @@ impl ClusterConnection {
         if let Some((host, port_str)) = addr.rsplit_once(':')
             && let Ok(port) = port_str.parse::<u16>()
         {
-            self.topology.reassign_slot(
-                slot,
-                NodeAddr {
-                    host: host.to_string(),
-                    port,
-                },
-            );
+            let master = NodeAddr {
+                host: host.to_string(),
+                port,
+            };
+            if self.read_preference != ReadPreference::Master
+                && self.topology.remove_replica(&master)
+            {
+                // A promotion affects every range listing the node as a
+                // replica, even though MOVED only tells us one new owner.
+                self.replica_refresh = Some(ReplicaRefresh {
+                    moved_slot: Some(slot),
+                    retry_at: Instant::now(),
+                });
+            }
+            self.topology.reassign_slot(slot, master);
         }
     }
 
@@ -1272,7 +1366,15 @@ impl ClusterConnection {
     /// and the keyless default moves to a current master if its node was
     /// demoted or removed.
     pub async fn refresh_topology(&mut self) -> Result<(), RedisError> {
-        let mut topology = self.discover_current_topology().await?;
+        self.refresh_nodes(None, None).await
+    }
+
+    async fn refresh_nodes(
+        &mut self,
+        failed: Option<&str>,
+        moved_slot: Option<u16>,
+    ) -> Result<(), RedisError> {
+        let mut topology = self.discover_current_topology(failed).await?;
 
         if let Some(ref map) = self.address_map {
             remap_topology_with_map(&mut topology, map);
@@ -1281,12 +1383,27 @@ impl ClusterConnection {
             remap_topology(&mut topology, host);
         }
 
+        if let Some(slot) = moved_slot
+            && topology.master_for_slot(slot) != self.topology.master_for_slot(slot)
+        {
+            return Ok(());
+        }
         let masters = dedup_node_addrs(topology.master_addrs());
         let replicas = if self.read_preference == ReadPreference::Master {
             Vec::new()
         } else {
             dedup_node_addrs(topology.replica_addrs())
         };
+        // Publish routing before replacing any role-specific sockets.
+        // Cancellation during connect then leaves lazy reconnects, never
+        // a new socket paired with the previous role map.
+        self.topology = topology;
+        self.replica_refresh = None;
+        if !masters.contains(&self.default_node)
+            && let Some(first) = masters.first()
+        {
+            self.default_node.clone_from(first);
+        }
         self.nodes
             .retain(|addr, _| masters.contains(addr) || replicas.contains(addr));
         self.replica_backoff
@@ -1295,6 +1412,9 @@ impl ClusterConnection {
         let connector = self.connector();
         for (addrs, readonly) in [(&masters, false), (&replicas, true)] {
             for addr in addrs {
+                if Some(addr.as_str()) == failed {
+                    continue;
+                }
                 if self
                     .nodes
                     .get(addr)
@@ -1341,13 +1461,15 @@ impl ClusterConnection {
             );
             self.default_node.clone_from(next);
         }
-        self.topology = topology;
         Ok(())
     }
 
     /// Run `CLUSTER SLOTS` against the first node that answers with at least
     /// one slot owner.
-    async fn discover_current_topology(&mut self) -> Result<ClusterTopology, RedisError> {
+    async fn discover_current_topology(
+        &mut self,
+        failed: Option<&str>,
+    ) -> Result<ClusterTopology, RedisError> {
         let mut candidates: Vec<String> = self.nodes.keys().cloned().collect();
         // Ask known masters before replicas, in a stable order.
         candidates.sort_by_key(|addr| {
@@ -1372,6 +1494,9 @@ impl ClusterConnection {
 
         let mut last_error = RedisError::ConnectionClosed;
         for addr in candidates {
+            if Some(addr.as_str()) == failed {
+                continue;
+            }
             // Reuse an existing socket, keeping it only if the exchange
             // completed; otherwise open a short-lived one.
             let result = match self.nodes.remove(&addr) {
@@ -1454,8 +1579,14 @@ impl redis_tower::TransactionExecutor for ClusterConnection {
 
         async move {
             let slot = slot?;
-            let node = self.transaction_node(slot)?;
-            self.ensure_connection(&node, false).await?;
+            let mut node = self.transaction_node(slot)?;
+            if let Err(error) = self.ensure_connection(&node, false).await {
+                // No WATCH or transaction frame has reached a server yet.
+                if self.max_redirects == 0 || !is_node_connection_error(&error) {
+                    return Err(error);
+                }
+                node = self.repair_master(slot, &node).await.ok_or(error)?;
+            }
             let result = self
                 .execute_transaction_on_node(&node, watch_frames, command_frames)
                 .await;
@@ -1497,7 +1628,7 @@ impl<Cmd: Command + 'static> tower_service::Service<Cmd> for ClusterConnection {
 
     fn call(&mut self, cmd: Cmd) -> Self::Future {
         let cmd_frame = cmd.to_frame();
-        let route = match self.route_command(&cmd_frame) {
+        let route = match self.route_command(&cmd_frame, RoutingSockets::Connected) {
             Ok(route) => route,
             Err(error) => return Box::pin(async move { Err(error) }),
         };
@@ -1621,6 +1752,12 @@ impl TransientError {
             _ => None,
         }
     }
+}
+
+/// A failed dial can mean the advertised owner is gone. A command timeout
+/// alone says nothing about the topology or whether a write ran.
+pub(crate) fn is_node_connection_error(error: &RedisError) -> bool {
+    error.is_connection_error() || matches!(error, RedisError::ConnectTimeout)
 }
 
 /// Whether `frame` is a `READONLY` error: the node is a replica (or a master
@@ -1903,6 +2040,13 @@ mod tests {
     #[cfg(unix)]
     use tokio_util::codec::Framed;
 
+    #[test]
+    fn connection_failures_include_dial_timeouts_but_not_command_timeouts() {
+        assert!(is_node_connection_error(&RedisError::ConnectionClosed));
+        assert!(is_node_connection_error(&RedisError::ConnectTimeout));
+        assert!(!is_node_connection_error(&RedisError::CommandTimeout));
+    }
+
     #[cfg(unix)]
     fn command_name(frame: &Frame) -> &[u8] {
         let Frame::Array(Some(parts)) = frame else {
@@ -2148,6 +2292,32 @@ mod tests {
             Some(Bytes::from_static(b"value"))
         );
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn service_prefers_a_connected_master_over_a_missing_replica() {
+        let addr = "127.0.0.1:7000";
+        let (client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        let mut topology = topology_for_addr(addr, 0, 16_383);
+        topology.slot_ranges_mut()[0].replicas.push(NodeAddr {
+            host: "127.0.0.1".into(),
+            port: 7001,
+        });
+        let mut cluster = cluster_over_stream(addr, client, topology);
+        cluster.read_preference = ReadPreference::PreferReplica;
+        let reply = tokio::spawn(async move {
+            read_until_contains(&mut server, b"GET").await;
+            server.write_all(b"$5\r\nvalue\r\n").await.unwrap();
+        });
+        let result = tower_service::Service::call(&mut cluster, Get::new("foo")).await;
+        assert_eq!(result.unwrap(), Some(Bytes::from_static(b"value")));
+        reply.await.unwrap();
+        cluster.read_preference = ReadPreference::Replica;
+        let error = tower_service::Service::call(&mut cluster, Get::new("foo"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("requires a connected replica"));
     }
 
     #[tokio::test]
@@ -2770,6 +2940,8 @@ mod tests {
             default_node: String::new(),
             seed_addr: String::new(),
             replica_backoff: HashMap::new(),
+            last_master_repair: None,
+            replica_refresh: None,
             host_override: Some("127.0.0.1".to_string()),
             address_map: None,
             read_preference: ReadPreference::Master,
@@ -2791,6 +2963,8 @@ mod tests {
             default_node: String::new(),
             seed_addr: String::new(),
             replica_backoff: HashMap::new(),
+            last_master_repair: None,
+            replica_refresh: None,
             host_override: None,
             address_map: None,
             read_preference: ReadPreference::Master,
@@ -2822,6 +2996,8 @@ mod tests {
             default_node: String::new(),
             seed_addr: String::new(),
             replica_backoff: HashMap::new(),
+            last_master_repair: None,
+            replica_refresh: None,
             host_override: None,
             address_map: Some(map),
             read_preference: ReadPreference::Master,
@@ -2854,6 +3030,8 @@ mod tests {
             default_node: String::new(),
             seed_addr: String::new(),
             replica_backoff: HashMap::new(),
+            last_master_repair: None,
+            replica_refresh: None,
             host_override: Some("127.0.0.1".to_string()),
             address_map: Some(map),
             read_preference: ReadPreference::Master,
@@ -2946,6 +3124,8 @@ mod tests {
             default_node: "10.0.0.1:7000".to_string(),
             seed_addr: String::new(),
             replica_backoff: HashMap::new(),
+            last_master_repair: None,
+            replica_refresh: None,
             host_override: None,
             address_map: None,
             read_preference: ReadPreference::Master,
@@ -2974,6 +3154,8 @@ mod tests {
             default_node: "10.0.0.1:7000".to_string(),
             seed_addr: String::new(),
             replica_backoff: HashMap::new(),
+            last_master_repair: None,
+            replica_refresh: None,
             host_override: None,
             address_map: None,
             read_preference: ReadPreference::Master,
@@ -3381,13 +3563,20 @@ mod tests {
     #[test]
     fn parse_moved_with_ipv6() {
         let frame = Frame::Error(Bytes::from("MOVED 3999 ::1:7001"));
-        // This won't parse correctly with rsplit_once(':') but let's verify behavior.
-        match parse_redirect(&frame) {
+        match parse_redirect(&frame).map(|redirect| redirect.resolved_against("127.0.0.1:7000")) {
             Some(Redirect::Moved { slot, addr }) => {
                 assert_eq!(slot, 3999);
                 assert_eq!(addr, "::1:7001");
             }
             _ => panic!("should parse as Moved"),
+        }
+    }
+
+    #[test]
+    fn only_a_bare_port_inherits_the_replying_host() {
+        assert_eq!(resolve_redirect_addr(":6381", "[::1]:7000"), "[::1]:6381");
+        for target in ["::1:7001", "::ffff:127.0.0.1:7001", "[::1]:7001"] {
+            assert_eq!(resolve_redirect_addr(target, "127.0.0.1:7000"), target);
         }
     }
 

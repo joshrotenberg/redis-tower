@@ -165,6 +165,131 @@ async fn persistent_readonly_surfaces_the_server_error_after_the_budget() {
     );
 }
 
+#[tokio::test]
+async fn direct_fan_out_backs_off_when_discovery_still_lists_a_demoted_master() {
+    let cluster = Cluster::new();
+    let a = fake_node(
+        cluster.clone(),
+        Arc::new(|request| {
+            request
+                .is(b"FLUSHALL")
+                .then(|| Action::Reply(err(READONLY_ERR)))
+        }),
+    )
+    .await;
+    let b = fake_node(cluster.clone(), Arc::new(|_| None)).await;
+    cluster.set(slots(vec![
+        (0, 8191, a.port, vec![]),
+        (8192, 16383, b.port, vec![]),
+    ]));
+    let mut direct = ClusterConnection::builder(a.addr())
+        .max_redirects(2)
+        .connect()
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    direct
+        .execute(RawCommand::new("FLUSHALL"))
+        .await
+        .unwrap_err();
+    assert_eq!(a.received("FLUSHALL"), 3);
+    assert_eq!(b.received("FLUSHALL"), 1);
+    assert!(started.elapsed() >= Duration::from_millis(100));
+}
+
+#[tokio::test]
+async fn moved_to_a_replica_reconciles_its_role_across_slots() {
+    let cluster = Cluster::new();
+    let b = fake_node(cluster.clone(), Arc::new(|_| None)).await;
+    let promoted = b.port;
+    let a = fake_node(
+        cluster.clone(),
+        Arc::new(move |request| {
+            if request.is(b"SET") {
+                let slot = redis_tower_cluster::slot_for_key(&request.args[1]);
+                return Some(Action::Reply(err(&format!(
+                    "MOVED {slot} 127.0.0.1:{promoted}"
+                ))));
+            }
+            (request.is(b"GET") && request.readonly).then(|| Action::Reply(bulk("replica")))
+        }),
+    )
+    .await;
+    cluster.set(slots(vec![(0, 16383, a.port, vec![b.port])]));
+    let mut conn = ClusterConnection::builder(a.addr())
+        .read_preference(ReadPreference::Replica)
+        .connect()
+        .await
+        .unwrap();
+
+    let write = || RawCommand::new("SET").arg("write-key").arg("v");
+    conn.execute(write()).await.unwrap();
+    let sockets = b.accepted.load(Ordering::SeqCst);
+
+    // CLUSTER SLOTS still lists b as a replica. Never send it a strict
+    // replica read, and never ask for topology on every failed read.
+    let before = cluster.refreshes();
+    for _ in 0..2 {
+        conn.execute(RawCommand::new("GET").arg("other-slot"))
+            .await
+            .unwrap_err();
+    }
+    assert_eq!(cluster.refreshes(), before + 1);
+    cluster.set(slots(vec![(0, 16383, b.port, vec![a.port])]));
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    for _ in 0..3 {
+        let read = RawCommand::new("GET").arg("other-slot");
+        assert_eq!(conn.execute(read).await.unwrap(), bulk("replica"));
+        conn.execute(write()).await.unwrap();
+    }
+    assert_eq!(b.accepted.load(Ordering::SeqCst), sockets);
+    assert_eq!(
+        b.received("GET"),
+        0,
+        "strict reads went to the promoted master"
+    );
+    assert_eq!(b.received("SET"), 4);
+}
+
+#[tokio::test]
+async fn strict_replica_reads_recover_if_the_slot_moves_again_before_verification() {
+    let cluster = Cluster::new();
+    let b = fake_node(
+        cluster.clone(),
+        Arc::new(|request| {
+            (request.is(b"GET") && request.readonly).then(|| Action::Reply(bulk("replica-again")))
+        }),
+    )
+    .await;
+    let promoted = b.port;
+    let a = fake_node(
+        cluster.clone(),
+        Arc::new(move |request| {
+            request.is(b"SET").then(|| {
+                let slot = redis_tower_cluster::slot_for_key(&request.args[1]);
+                Action::Reply(err(&format!("MOVED {slot} 127.0.0.1:{promoted}")))
+            })
+        }),
+    )
+    .await;
+    cluster.set(slots(vec![(0, 16383, a.port, vec![b.port])]));
+    let mut conn = ClusterConnection::builder(a.addr())
+        .read_preference(ReadPreference::Replica)
+        .connect()
+        .await
+        .unwrap();
+    conn.execute(RawCommand::new("SET").arg("key").arg("v"))
+        .await
+        .unwrap();
+
+    // b was promoted and demoted again. No more writes arrive to produce
+    // another MOVED, so repeated discovery must eventually supersede it.
+    let read = || RawCommand::new("GET").arg("key");
+    conn.execute(read()).await.unwrap_err();
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    assert_eq!(conn.execute(read()).await.unwrap(), bulk("replica-again"));
+}
+
 /// `ClusterConnection` used to keep one socket per address regardless of
 /// role. After a failover the demoted master is the shard's replica, but its
 /// socket was opened as a master (no READONLY), so strict replica reads on it
@@ -218,6 +343,64 @@ async fn cluster_connection_reopens_a_demoted_masters_socket_for_replica_reads()
         .await
         .expect("writes reach the promoted master");
     assert_eq!(b.received("SET"), 1);
+}
+
+#[tokio::test]
+async fn direct_master_loss_refreshes_before_the_next_write_without_replay() {
+    let cluster = Cluster::new();
+    let a = fake_node(
+        cluster.clone(),
+        Arc::new(|request| request.is(b"INCR").then_some(Action::Close)),
+    )
+    .await;
+    let b = fake_node(cluster.clone(), default_handler()).await;
+    cluster.set(slots(vec![
+        (0, 8191, a.port, vec![]),
+        (8192, 16383, b.port, vec![]),
+    ]));
+    let mut conn = ClusterConnection::connect(&a.addr()).await.unwrap();
+    let key = key_in(0, 8191);
+    let incr = || RawCommand::new("INCR").arg(&key);
+
+    // The server saw the first write, but no reply reached the client.
+    assert!(conn.execute(incr()).await.is_err());
+    assert_eq!(a.received("INCR"), 1);
+    assert_eq!(b.received("INCR"), 0);
+
+    drop(a);
+    tokio::task::yield_now().await;
+    cluster.set(slots(vec![(0, 16383, b.port, vec![])]));
+    conn.execute(incr())
+        .await
+        .expect("surviving node reports the new owner");
+    assert_eq!(b.received("INCR"), 1);
+}
+
+#[tokio::test]
+async fn failed_replica_rebuild_backs_off_during_ordinary_reads() {
+    let cluster = Cluster::new();
+    let a = fake_node(cluster.clone(), default_handler()).await;
+    cluster.set(slots(vec![(0, 16383, a.port, vec![])]));
+    let client = MultiplexedClusterClient::builder(a.addr())
+        .read_preference(ReadPreference::PreferReplica)
+        .connect()
+        .await
+        .unwrap();
+    let offline = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = offline.local_addr().unwrap().port();
+    drop(offline);
+    cluster.set(slots(vec![(0, 16383, a.port, vec![port])]));
+    client.refresh_topology().await.unwrap();
+    let before = cluster.refreshes();
+    for _ in 0..3 {
+        client
+            .execute(RawCommand::new("GET").arg("k"))
+            .await
+            .unwrap();
+    }
+    // Any submitted refresh must finish before shutdown returns.
+    client.shutdown().await;
+    assert_eq!(cluster.refreshes(), before);
 }
 
 /// A `ClusterConnection` refresh asked only its first socket, failed when one

@@ -208,6 +208,11 @@ impl PubSubConnection {
     }
     /// See [`NamedPubSubConnection::sunsubscribe`].
     pub async fn sunsubscribe(&mut self, names: &[&str]) -> Result<(), RedisError> {
+        // Keep this snapshot consistent with the inner replay set if the
+        // caller cancels before the acknowledgement arrives.
+        self.subscriptions
+            .shard_channels
+            .retain(|name| !names.is_empty() && !names.contains(&name.as_str()));
         let result = self.inner.sunsubscribe(names).await;
         self.subscriptions = self.inner.subscriptions().into();
         result
@@ -658,7 +663,10 @@ impl<N: PubSubName> NamedPubSubConnection<N> {
         self.sunsubscribe_bytes(&names).await
     }
 
-    /// Byte-oriented `SUNSUBSCRIBE`; names and acknowledgements retain exact bytes.
+    /// Byte-oriented `SUNSUBSCRIBE`. Names and acknowledgements retain exact bytes.
+    /// Once polled, cancellation withdraws these channels from reconnect
+    /// replay even if delivery of the command is uncertain. A server error
+    /// restores the subscriptions.
     pub async fn sunsubscribe_bytes(&mut self, channels: &[&[u8]]) -> Result<(), RedisError> {
         if channels.is_empty() {
             // A no-argument SUNSUBSCRIBE is acknowledged once per channel the
@@ -668,11 +676,18 @@ impl<N: PubSubName> NamedPubSubConnection<N> {
             self.apply_buffered_server_unsubscribes();
         }
         let tracked: Vec<N> = self.subs.shard_channels.iter().cloned().collect();
-        self.send_unsubscribe("SUNSUBSCRIBE", channels, "sunsubscribe", &tracked)
-            .await?;
-
+        // Record the caller's intent before the first write can be cancelled.
+        // Otherwise a late acknowledgement looks like a server-initiated
+        // drop, and cluster recovery subscribes the caller again.
         NamedSubscriptions::remove(&mut self.subs.shard_channels, channels);
-        Ok(())
+        let result = self
+            .send_unsubscribe("SUNSUBSCRIBE", channels, "sunsubscribe", &tracked)
+            .await;
+        if matches!(result, Err(RedisError::Redis(_))) {
+            // An explicit refusal leaves the server's subscription intact.
+            self.subs.shard_channels.extend(tracked);
+        }
+        result
     }
 
     /// Unsubscribe from one or more patterns.
@@ -921,7 +936,16 @@ impl<N: PubSubName> NamedPubSubConnection<N> {
             match Self::extract_confirmation_channel(&frame, expected_kind) {
                 Some(Ok(channel)) => {
                     if pending.remove(channel.as_ref()) {
-                        // Matched an expected channel -- continue.
+                        if expected_kind == "ssubscribe" {
+                            // A cancelled SUNSUBSCRIBE can leave a late reply on
+                            // this socket. Only drops older than this exact ACK
+                            // are stale. A later drop while waiting on another
+                            // channel still belongs to the new subscription.
+                            self.buffered_frames.retain(|frame| {
+                                Self::server_shard_unsubscribe(frame)
+                                    .is_none_or(|old| old.name_bytes() != channel.as_ref())
+                            });
+                        }
                         continue;
                     }
                     // Confirmation for a channel we did not request in this call.
@@ -1857,6 +1881,42 @@ mod tests {
 
     fn push(items: Vec<Frame>) -> Frame {
         Frame::Push(items)
+    }
+
+    #[tokio::test]
+    async fn resubscribe_supersedes_only_older_unsubscribe_frames_for_the_same_channel() {
+        let (mut pubsub, mut server) = binary_pubsub_pair().await;
+        let ack = |kind, name, count| push(vec![bulk(kind), bulk(name), Frame::Integer(count)]);
+        server.send(ack("ssubscribe", "{s}a", 1)).await.unwrap();
+        pubsub.ssubscribe_bytes(&[b"{s}a"]).await.unwrap();
+        assert_eq!(
+            server.next().await.unwrap().unwrap(),
+            array(vec![bulk("SSUBSCRIBE"), bulk("{s}a")])
+        );
+        tokio::select! {
+            result = pubsub.sunsubscribe_bytes(&[b"{s}a"]) => panic!("unexpected {result:?}"),
+            request = server.next() => assert_eq!(request.unwrap().unwrap(),
+                array(vec![bulk("SUNSUBSCRIBE"), bulk("{s}a")])),
+        }
+
+        // The cancelled request's reply precedes the new subscription. A
+        // genuine drop follows it while the second channel is still pending.
+        for frame in [
+            ack("sunsubscribe", "{s}a", 0),
+            ack("ssubscribe", "{s}a", 1),
+            push(vec![bulk("smessage"), bulk("{s}a"), bulk("fresh")]),
+            ack("sunsubscribe", "{s}a", 0),
+            ack("ssubscribe", "{s}b", 1),
+        ] {
+            server.send(frame).await.unwrap();
+        }
+        pubsub.ssubscribe_bytes(&[b"{s}a", b"{s}b"]).await.unwrap();
+        assert!(matches!(pubsub.next_event().await.unwrap().unwrap(),
+            NamedPubSubEvent::Message(m) if m.payload.as_ref() == b"fresh"));
+        assert_eq!(pubsub.subscriptions().shard_channels.len(), 2);
+        assert!(matches!(pubsub.next_event().await.unwrap().unwrap(),
+            NamedPubSubEvent::ShardChannelUnsubscribed(channel) if channel.as_ref() == b"{s}a"));
+        assert_eq!(pubsub.subscriptions().shard_channels.len(), 1);
     }
 
     /// Redis drops a shard subscription by itself when the channel's slot

@@ -175,6 +175,18 @@ impl ClusterTopology {
         addrs
     }
 
+    /// Stop routing replica reads to a newly promoted master. A subsequent
+    /// discovery supplies the replacement replicas for affected ranges.
+    pub(crate) fn remove_replica(&mut self, master: &NodeAddr) -> bool {
+        let mut removed = false;
+        for range in &mut self.slot_ranges {
+            let before = range.replicas.len();
+            range.replicas.retain(|node| node != master);
+            removed |= range.replicas.len() != before;
+        }
+        removed
+    }
+
     /// Reassign a single slot to a new master after a MOVED redirect,
     /// splitting its containing range if necessary.
     ///

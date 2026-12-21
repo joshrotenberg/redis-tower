@@ -96,7 +96,9 @@ pub type BinaryClusterPubSubConnection = NamedClusterPubSubConnection<Bytes>;
 /// Sharded Cluster Pub/Sub with text channel names.
 pub struct ShardedClusterPubSubConnection {
     inner: NamedShardedClusterPubSubConnection<String>,
-    subscriptions: Subscriptions,
+    // Derive the text view only when requested. A cancelled call can
+    // change the inner set before returning, so invalidate before polling.
+    subscriptions: std::sync::OnceLock<Subscriptions>,
 }
 impl ShardedClusterPubSubConnection {
     pub(crate) async fn connect(
@@ -104,10 +106,9 @@ impl ShardedClusterPubSubConnection {
         channels: &[&[u8]],
     ) -> Result<Self, RedisError> {
         let inner = NamedShardedClusterPubSubConnection::connect(backend, channels).await?;
-        let subscriptions = inner.subscriptions().into();
         Ok(Self {
             inner,
-            subscriptions,
+            subscriptions: std::sync::OnceLock::new(),
         })
     }
     /// Node currently hosting the dedicated socket.
@@ -116,7 +117,8 @@ impl ShardedClusterPubSubConnection {
     }
     /// Confirmed subscriptions replayed after a reconnect.
     pub fn subscriptions(&self) -> &Subscriptions {
-        &self.subscriptions
+        self.subscriptions
+            .get_or_init(|| self.inner.subscriptions().into())
     }
     /// Hash slot shared by all subscribed channels.
     pub fn slot(&self) -> u16 {
@@ -124,30 +126,25 @@ impl ShardedClusterPubSubConnection {
     }
     /// See [`NamedShardedClusterPubSubConnection::subscribe`].
     pub async fn subscribe(&mut self, names: &[&str]) -> Result<(), RedisError> {
-        let result = self.inner.subscribe(names).await;
-        self.subscriptions = self.inner.subscriptions().into();
-        result
+        self.subscriptions.take();
+        self.inner.subscribe(names).await
     }
     /// See [`NamedShardedClusterPubSubConnection::unsubscribe`].
     pub async fn unsubscribe(&mut self, names: &[&str]) -> Result<(), RedisError> {
-        let result = self.inner.unsubscribe(names).await;
-        self.subscriptions = self.inner.subscriptions().into();
-        result
+        self.subscriptions.take();
+        self.inner.unsubscribe(names).await
     }
     /// See [`NamedShardedClusterPubSubConnection::ssubscribe`].
     pub async fn ssubscribe(&mut self, names: &[&str]) -> Result<(), RedisError> {
-        let result = self.inner.ssubscribe(names).await;
-        self.subscriptions = self.inner.subscriptions().into();
-        result
+        self.subscribe(names).await
     }
     /// See [`NamedShardedClusterPubSubConnection::sunsubscribe`].
     pub async fn sunsubscribe(&mut self, names: &[&str]) -> Result<(), RedisError> {
-        let result = self.inner.sunsubscribe(names).await;
-        self.subscriptions = self.inner.subscriptions().into();
-        result
+        self.unsubscribe(names).await
     }
     /// Receive a message, reconnecting and replaying subscriptions as needed.
     pub async fn next_message(&mut self) -> Result<PubSubMessage, RedisError> {
+        self.subscriptions.take();
         self.inner.next_message().await.map(Into::into)
     }
     /// Consume this connection as a reconnect-aware message stream.
@@ -434,6 +431,8 @@ impl<N: PubSubName> NamedShardedClusterPubSubConnection<N> {
     }
 
     /// Remove shard channels, or all shard channels when empty.
+    /// Cancellation after dispatch leaves the channels out of reconnect
+    /// replay. A late acknowledgement does not trigger migration recovery.
     pub async fn unsubscribe(&mut self, channels: &[&str]) -> Result<(), RedisError> {
         let names: Vec<&[u8]> = channels.iter().map(|name| name.as_bytes()).collect();
         self.unsubscribe_bytes(&names).await
@@ -493,7 +492,12 @@ impl<N: PubSubName> NamedShardedClusterPubSubConnection<N> {
                 continue;
             }
             if !self.dropped.is_empty() {
-                self.resubscribe_dropped().await?;
+                if let Err(error) = self.resubscribe_dropped().await {
+                    // The previous refresh may predate a rejected replay.
+                    // A later call gets fresh discovery even with no redirects.
+                    self.dropped_at = Some(Instant::now());
+                    return Err(error);
+                }
                 continue;
             }
             if self.owner_check_pending {

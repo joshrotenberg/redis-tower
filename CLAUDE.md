@@ -99,8 +99,10 @@ backoff, no retry limit). A sharded session also follows the server's own
 `sunsubscribe` -- Redis drops a shard subscription when its slot migrates or
 its node is demoted, with the socket still open -- surfaced by
 `NamedPubSubConnection::next_event` in `redis-tower`. Recovery work is stored
-on the session before it is awaited, so `next_message` is cancel-safe. A
-regular session stays pinned to its node and errors once the node leaves the
+on the session before it is awaited, so `next_message` is cancel-safe.
+A caller's `SUNSUBSCRIBE` withdraws the channels from replay before writing.
+Cancellation leaves them withdrawn. An explicit refusal restores them.
+A regular session stays pinned to its node and errors once the node leaves the
 topology.
 
 ### Cluster resilience (both clients)
@@ -111,7 +113,10 @@ topology.
   rejected the command unexecuted.
 - `connect()` is best-effort per node; owners without a worker are connected
   lazily when routed to. `ClusterConnection` tracks the role each socket was
-  opened for (`NodeSocket`) and backs off replicas whose reconnect failed.
+  opened for (`NodeSocket`). A failed master connection before dispatch can
+  trigger one rate-limited lookup of a new owner. Transport errors after a
+  write never trigger a replay. Failed replica repairs back off per address
+  for up to five seconds in both clients.
 - Node-scoped keyless commands fan out with aggregation (`node_scope.rs`):
   `DBSIZE` summed, `FLUSHALL`/`FLUSHDB`/`SAVE`/`BGSAVE`/`FUNCTION
   LOAD|FLUSH|DELETE|RESTORE` on every master, `SCRIPT LOAD|FLUSH|EXISTS` and
@@ -204,7 +209,7 @@ cargo test --test test_strings --all-features
 cargo test --test '*' --all-features   # all standalone integration tests
 ```
 
-Test files: `integration.rs`, `client_side_caching_v2.rs`, `redis_8x_commands.rs`, `test_acl.rs`, `test_auth.rs`, `test_bitmap.rs`, `test_bloom.rs`, `test_errors.rs`, `test_exotic.rs`, `test_geo.rs`, `test_hashes.rs`, `test_hyperloglog.rs`, `test_infrastructure.rs`, `test_keys.rs`, `test_large_values.rs`, `test_lists.rs`, `test_maintenance.rs`, `test_monitor.rs`, `test_object.rs`, `test_pool.rs`, `test_resilience_integration.rs`, `test_scan_stream.rs`, `test_scripting.rs`, `test_server.rs`, `test_sets.rs`, `test_sorted_sets.rs`, `test_streams.rs`, `test_strings.rs`
+Test files: `integration.rs`, `client_side_caching_v2.rs`, `redis_8x_commands.rs`, `test_acl.rs`, `test_auth.rs`, `test_bitmap.rs`, `test_bloom.rs`, `test_errors.rs`, `test_exotic.rs`, `test_geo.rs`, `test_hashes.rs`, `test_hyperloglog.rs`, `test_infrastructure.rs`, `test_keys.rs`, `test_large_values.rs`, `test_lists.rs`, `test_maintenance.rs`, `test_monitor.rs`, `test_object.rs`, `test_pool.rs`, `test_resilience_integration.rs`, `test_resp_protocol_parity.rs`, `test_scan_stream.rs`, `test_scripting.rs`, `test_server.rs`, `test_sets.rs`, `test_sorted_sets.rs`, `test_streams.rs`, `test_strings.rs`
 
 The admin-command fixtures stay in this tier rather than requiring Docker.
 `test_acl.rs` provisions an `aclfile`-backed Redis process and verifies the
@@ -384,8 +389,15 @@ Merges are manual -- GitHub auto-merge is **not** enabled (`gh pr merge --auto` 
 - **Sentinel failover sim is destructive** -- the failover phases kill processes in their topology (a sentinel, then the master). As of #509 they live in their own binary (`sentinel_failover.rs`) on a separate port block, wrapped in a single `sentinel_failover_sequence` test that fixes their order, so they no longer degrade the healthy `sentinel_integration` suite and the sentinel tests are robust to parallel and reordered execution.
 - **`idempotent()` on `Command` trait** -- defaults to `false`. Read-only commands override to `true`. `ReconnectService` will not retry non-idempotent commands on `ConnectionClosed` to prevent silent data duplication.
 - **RESP3 changes response frame shapes** -- as of #478 `connect()`/`connect_url` (and siblings) negotiate RESP3 by default (Auto + `HELLO 3`, RESP2 fallback). RESP3 swaps several wire types vs RESP2, so any command's `parse_response` that touches them must accept BOTH: map-shaped replies arrive as `Frame::Map(pairs)` instead of a flat `Frame::Array` (FUNCTION STATS, COMMAND DOCS, XINFO STREAM/GROUPS/CONSUMERS, XREAD/XREADGROUP), and human-readable text arrives as `Frame::VerbatimString(format, data)` instead of `Frame::BulkString` (INFO, CLIENT INFO, CLIENT LIST, MEMORY DOCTOR, LOLWUT). The fix pattern is to add the RESP3 arm alongside the RESP2 one (flatten maps to the `[k,v,...]` array shape; treat verbatim like bulk). `standalone_cmd` in `integration.rs` is pinned to RESP2 via `connect_with_protocol(.., Resp2)` so the suite still exercises both wire formats; every other standalone test runs RESP3 through `conn()`.
+  Doubles are the other trap: RESP2 sends them as bulk strings, RESP3 as `Frame::Double`, except `inf`/`-inf`/`nan`, which the codec deliberately leaves as `Frame::SpecialFloat` (downstream consumers match on it; do not normalize it in the codec). Typed parsers in `redis-tower-commands` decode doubles through the crate-private `reply::double`/`reply::optional_double` (`src/reply.rs`); module clients use `f64::from_frame`. RESP3 also nests pair replies that RESP2 sends flat (`ZPOPMIN key count`, every `WITHSCORES` read): use `parse_member_score_pairs`. Nulls differ too (`$-1`/`*-1` in RESP2, `_` in RESP3), including inside arrays (RedisJSON JSONPath matches, `XREADGROUP` entries deleted while pending). `crates/redis-tower-commands/tests/resp_protocol_parity.rs` feeds captured wire bytes for both protocols through the codec, and `crates/redis-tower/tests/test_resp_protocol_parity.rs` compares typed results from live RESP2 and RESP3 connections; add a case to both when fixing a reply shape.
 
 ## Current Status
+
+`FromFrame` decoding of RESP3 doubles into `String` or `Bytes` uses a private
+port of Redis fpconv's digit generator. Keep its conservative rounding
+boundaries: a generic shortest formatter can select a different decimal for
+values such as `1e23`, breaking text parity with RESP2. The captured-wire and
+live parity suites cover both signs and adjacent binary64 values.
 
 The current follow-up backlog is tracked by issue #701. It covers findings from
 the first substantial external consumer, protocol completeness, conformance,

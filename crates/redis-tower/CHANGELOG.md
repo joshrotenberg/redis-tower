@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- remove shard channels from reconnect replay before sending `SUNSUBSCRIBE`
+  so a cancelled wait cannot revive them. An explicit refusal restores them
 - stop treating a server-initiated `sunsubscribe` (Redis sends one when a
   shard channel's slot migrates away or its node is demoted) as an ordinary
   confirmation: the channel is removed from `subscriptions()` so reconnects no
@@ -37,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - require `metrics` 0.24.4 for the `metrics` feature; the metrics layer uses
   `description:`/`unit:` macro arguments that 0.24.0–0.24.3 reject, so those
   versions satisfied the old requirement but failed to compile
+- report the first transaction queue error when `EXEC` fails on a standard
+  or cached multiplexed client (#784)
 
 ## [0.1.4](https://github.com/joshrotenberg/redis-tower/compare/redis-tower-v0.1.3...redis-tower-v0.1.4) - 2026-10-01
 
