@@ -16,6 +16,17 @@ PAYLOADS = (16, 64, 1024, 16 * 1024, 100 * 1024)
 CONCURRENCIES = (1, 8, 32, 128)
 PIPELINE_DEPTHS = (10, 100, 1000)
 PUBLICATION_MEASUREMENT_SECS = 10.0
+SUMMARY_SCHEMA = 3
+MATRIX_RUNS = 3
+MATRIX_LATENCY = {
+    "measurement_model": "closed_loop_saturation",
+    "accounting": "successful_completions_only",
+    "percentile_aggregation": "mean_of_per_run_percentiles",
+    "max_aggregation": "maximum_of_run_maxima",
+    "coordinated_omission_corrected": False,
+    "runs_per_cell": MATRIX_RUNS,
+    "sample_count_field": "total_batches",
+}
 SOAK_RSS_TAIL_WINDOW_INTERVALS = 10
 SOAK_RSS_MAX_GROWTH_BYTES = 16 * 1024 * 1024
 SOAK_RSS_MAX_GROWTH_FRACTION = 0.5
@@ -127,7 +138,7 @@ def validate_matrix(
     workloads: Sequence[str],
     payloads: Sequence[int] = PAYLOADS,
     concurrencies: Sequence[int] = CONCURRENCIES,
-    runs: int = 3,
+    runs: int = MATRIX_RUNS,
     commands_per_batch: int | None = None,
     measurement_secs: float | None = None,
     require_samples: bool = False,
@@ -399,6 +410,7 @@ def render_svg(
     metric: str,
     title: str,
     output: Path,
+    subtitle: str = "",
 ) -> None:
     width, height = 1280, 620
     margin_left, margin_right = 82, 34
@@ -419,9 +431,16 @@ def render_svg(
         ".frame{fill:#fff;stroke:#aab4bf;stroke-width:1}.line{fill:none;stroke-width:2.2}",
         "</style>",
         '<rect width="100%" height="100%" fill="#f8fafc"/>',
-        f'<text class="title" x="{width / 2}" y="38" text-anchor="middle">{html.escape(title)}</text>',
+        f'<text class="title" x="{width / 2}" y="{28 if subtitle else 38}" '
+        f'text-anchor="middle">{html.escape(title)}</text>',
         '<text class="axis" x="640" y="600" text-anchor="middle">Concurrency</text>',
     ]
+
+    if subtitle:
+        parts.append(
+            f'<text class="axis" x="{width / 2}" y="48" text-anchor="middle">'
+            f'{html.escape(subtitle)}</text>'
+        )
 
     for panel_index, (panel_title, rows) in enumerate(panels):
         x0 = margin_left + panel_index * (panel_width + gap)
@@ -767,6 +786,14 @@ def main() -> int:
         action="store_true",
         help="validate development matrices but emit an explicitly incomplete summary",
     )
+    # The manifest verifier reproduces already-sealed v2 reports byte for byte.
+    parser.add_argument(
+        "--summary-schema",
+        type=int,
+        choices=(2, SUMMARY_SCHEMA),
+        default=SUMMARY_SCHEMA,
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
 
@@ -853,15 +880,25 @@ def main() -> int:
         title="Redis client throughput vs concurrency",
         output=args.output_dir / "throughput-vs-concurrency.svg",
     )
+    legacy = args.summary_schema == 2
     render_svg(
         standalone,
         cluster,
         metric="p99_us",
-        title="Redis client p99 latency vs concurrency",
+        title=(
+            "Redis client p99 latency vs concurrency"
+            if legacy
+            else "Mean of per-run p99 latency vs concurrency"
+        ),
+        subtitle=(
+            ""
+            if legacy
+            else "Closed-loop saturation, successful GETs only. No correction for coordinated omission."
+        ),
         output=args.output_dir / "p99-vs-concurrency.svg",
     )
     summary: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": args.summary_schema,
         "mode": "matrix_only_development" if args.matrix_only else "publication",
         "publication_complete": not args.matrix_only,
         "incomplete_reason": "four_hour_soak_not_run" if args.matrix_only else None,
@@ -873,6 +910,8 @@ def main() -> int:
         },
         "pipeline_concurrency_sweep": pipeline_concurrency,
     }
+    if not legacy:
+        summary["matrix_latency"] = MATRIX_LATENCY
     if args.soak is not None:
         summary["soak"] = validate_soak(args.soak)
     summary_name = "summary.incomplete.json" if args.matrix_only else "summary.json"

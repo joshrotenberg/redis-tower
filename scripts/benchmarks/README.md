@@ -236,6 +236,19 @@ These probes measure CPU, peak RSS and completions at a configured target
 rate with one in-flight operation per socket. They provide no open-loop
 latency distribution. See the [probe methodology](../../crates/resource-bench/README.md).
 
+### Reading the rendered comparisons
+
+Summary schema 3 records the matrix measurement model in `matrix_latency`.
+Each point on the p99 chart is the arithmetic mean of three per-run p99s.
+The maximum is the largest run maximum. These closed-loop saturation tests
+time successful completions only and do not correct for coordinated omission.
+Use `total_batches` in each row or raw sample for its latency observation count.
+GET and SET have one command per batch. A pipeline contributes one observation
+per completed batch, regardless of depth. The soak has separate accounting.
+
+New archives require schema 3. Verification still reproduces the original
+schema 2 summaries and charts for previously sealed archives.
+
 ### Sealed publication artifacts
 
 A completed result directory is self-verifying on any host; this does not
