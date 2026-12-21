@@ -44,6 +44,18 @@ class ResourceProfiles(unittest.TestCase):
             with self.subTest(client=client):
                 self.assertTrue(self.accepts(matched(client)))
 
+    def test_target_bounds_attempts_but_does_not_guarantee_delivery(self):
+        report = matched()
+        report['config']['target_ops_per_sec'] = 8
+        cpu = report['cpu']
+        cpu['target_ops_per_sec'] = 8
+        for attempts, accepted in [(5, True), (8, True), (9, False)]:
+            cpu.update(attempted_ops=attempts, successful_ops=attempts,
+                       attempted_ops_per_sec=attempts / cpu['launch_window_seconds'],
+                       achieved_ops_per_sec=attempts / cpu['wall_seconds'])
+            with self.subTest(attempts=attempts):
+                self.assertEqual(self.accepts(report), accepted)
+
     def test_rejects_policy_drift(self):
         original = matched()
         for section, field, value in [

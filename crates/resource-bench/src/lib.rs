@@ -3,7 +3,7 @@
 //! Each client adapter is compiled into its own binary so measurements do not
 //! include another client's dependency graph. The probe reports peak resident
 //! memory before and after opening independent connections, then measures
-//! process CPU while offering a fixed GET rate.
+//! process CPU at a target GET rate with one outstanding GET per worker.
 
 use std::env;
 use std::mem::MaybeUninit;
@@ -20,7 +20,7 @@ pub use policy::{KeepalivePolicy, ProbePolicy, ProbeProfile};
 /// Feature-selected adapters shared by isolated binaries and live tests.
 pub mod adapters;
 
-/// Key used by every client implementation during the fixed-rate workload.
+/// Key used by every client implementation during the GET workload.
 pub const FIXTURE_KEY: &str = "resource-bench:payload";
 
 /// Exact Cargo feature selection used to compile one subject client.
@@ -102,7 +102,7 @@ pub struct ProbeConfig {
     pub redis_endpoint: String,
     /// Number of independent live connections retained during the probe.
     pub connections: usize,
-    /// Aggregate GET rate offered across all connections.
+    /// Target aggregate GET rate across all connections.
     pub target_ops_per_sec: u64,
     /// Unmeasured CPU-workload warmup.
     pub warmup_secs: u64,
@@ -221,7 +221,7 @@ pub struct ProbeReport {
     pub policy: ProbePolicy,
     /// Peak-RSS measurements.
     pub rss: RssReport,
-    /// Fixed-offered-rate CPU measurements.
+    /// CPU measurements for the completion-gated GET workload.
     pub cpu: CpuReport,
 }
 
@@ -236,11 +236,11 @@ pub struct RssReport {
     pub connection_delta_bytes: u64,
     /// Amortized connection delta.
     pub bytes_per_connection: f64,
-    /// Peak RSS after the fixed-rate workload.
+    /// Peak RSS after the GET workload.
     pub post_workload_peak_bytes: u64,
 }
 
-/// CPU and completion accounting for the fixed offered-rate window.
+/// CPU and completion accounting for the measured GET window.
 #[derive(Debug, Serialize)]
 pub struct CpuReport {
     /// Requested aggregate rate.
@@ -249,7 +249,7 @@ pub struct CpuReport {
     pub attempted_ops_per_sec: f64,
     /// Successful, payload-validated operations divided by wall time.
     pub achieved_ops_per_sec: f64,
-    /// Total attempts in the measured window.
+    /// GETs started before the launch deadline. Unstarted slots are excluded.
     pub attempted_ops: u64,
     /// Successful payload-validated GETs.
     pub successful_ops: u64,
@@ -259,7 +259,7 @@ pub struct CpuReport {
     pub cutoff_ops: u64,
     /// Intended operation-launch window.
     pub launch_window_seconds: f64,
-    /// Time spent after the launch deadline draining an in-flight operation.
+    /// Wall time beyond the launch window, including any drain and worker teardown.
     pub drain_seconds: f64,
     /// Total measured wall time, including the bounded drain.
     pub wall_seconds: f64,
@@ -823,13 +823,14 @@ mod tests {
         };
         left.add(WindowStats {
             attempted: 5,
-            successful: 4,
+            successful: 3,
             errors: 1,
-            cutoff: 0,
+            cutoff: 1,
         });
         assert_eq!(left.attempted, 8);
-        assert_eq!(left.successful, 6);
+        assert_eq!(left.successful, 5);
         assert_eq!(left.errors, 2);
+        assert_eq!(left.cutoff, 1);
     }
 
     #[cfg(unix)]
@@ -943,6 +944,58 @@ mod tests {
         assert_eq!(stats.cutoff, 0);
         assert!(started.elapsed() >= Duration::from_millis(100));
         assert!(started.elapsed() <= Duration::from_millis(200));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_worker_loses_only_its_own_unstarted_slots() {
+        let canceled = Arc::new(AtomicBool::new(false));
+        let stalled = CancellationSensitiveConnection {
+            generation: 0,
+            canceled: canceled.clone(),
+        };
+        let healthy = CancellationSensitiveConnection {
+            generation: 1,
+            canceled: Arc::new(AtomicBool::new(false)),
+        };
+        let (connections, stats) = run_window(
+            vec![stalled, healthy],
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+            8,
+            Arc::from(&b"x"[..]),
+            WindowErrorMode::Count,
+        )
+        .await
+        .expect("drain the measured window");
+
+        // Each worker owns four slots. Only the stalled worker's first GET starts.
+        assert_eq!(stats.attempted, 5);
+        assert_eq!(stats.successful, 4);
+        assert_eq!(stats.errors, 0);
+        assert_eq!(stats.cutoff, 1);
+        assert!(canceled.load(Ordering::SeqCst));
+        assert!(connections[0].is_none());
+        assert!(connections[1].is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn measured_errors_count_as_attempts_and_leave_later_slots_available() {
+        let (connections, stats) = run_window(
+            vec![ErrorConnection],
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+            3,
+            Arc::from(&b"x"[..]),
+            WindowErrorMode::Count,
+        )
+        .await
+        .expect("count command failures during measurement");
+
+        assert_eq!(stats.attempted, 3);
+        assert_eq!(stats.successful, 0);
+        assert_eq!(stats.errors, 3);
+        assert_eq!(stats.cutoff, 0);
+        assert!(connections[0].is_some());
     }
 
     #[tokio::test(start_paused = true)]
