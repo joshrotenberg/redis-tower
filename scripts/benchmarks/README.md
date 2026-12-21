@@ -233,8 +233,10 @@ probe and build contracts, each client's profile and settings, matched
 socket policies, and clean build provenance. Failed jobs can upload partial
 files for diagnosis. Only a successful validation writes `weekly-manifest.json`.
 These probes measure CPU, peak RSS and completions at a configured target
-rate with one in-flight operation per socket. They provide no open-loop
-latency distribution. See the [probe methodology](../../crates/resource-bench/README.md).
+rate with one in-flight operation per socket. A validated pair can have
+different attempt counts even at the same target. Compare actual work before
+interpreting CPU differences. The probes provide no open-loop latency
+distribution. See the [probe methodology](../../crates/resource-bench/README.md).
 
 ### Reading the rendered comparisons
 
