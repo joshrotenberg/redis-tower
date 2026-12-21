@@ -155,6 +155,13 @@ jobs:
         run: |
           results_dir="$RUNNER_TEMP/resource-results"
           mkdir -p "$results_dir"
+          if [ ! -f Cargo.lock ]; then
+            cargo generate-lockfile
+          fi
+          cp Cargo.lock "$results_dir/Cargo.lock"
+          git rev-parse HEAD > "$results_dir/source-sha.txt"
+          cargo --version > "$results_dir/cargo-version.txt"
+          python3 scripts/benchmarks/validate_resource_results.py --result-dir "$results_dir" --record-config
           redis-server --port 6481 --save '' --appendonly no --daemonize yes
           cleanup() { redis-cli -p 6481 shutdown nosave >/dev/null 2>&1 || true; }
           trap cleanup EXIT
@@ -168,35 +175,34 @@ jobs:
           redis-server --version > "$results_dir/redis-version.txt"
           rustc -Vv > "$results_dir/rust-version.txt"
 
-          cargo run -p resource-bench --release \
+          cargo run --locked -p resource-bench --release \
             --no-default-features --features client-redis-tower \
             --bin resource-redis-tower -- --json \
             > "$results_dir/redis-tower.json"
-          cargo run -p resource-bench --release \
+          cargo run --locked -p resource-bench --release \
             --no-default-features --features client-redis-rs \
             --bin resource-redis-rs -- --json \
             > "$results_dir/redis-rs.json"
-          cargo run -p resource-bench --release \
+          cargo run --locked -p resource-bench --release \
             --no-default-features --features client-fred \
             --bin resource-fred -- --json \
             > "$results_dir/fred.json"
           RESOURCE_PROFILE=matched-mux-resp2-v1 \
           REDIS_URL='redis://127.0.0.1:6481/?protocol=resp2' \
-          cargo run -p resource-bench --release \
+          cargo run --locked -p resource-bench --release \
             --no-default-features --features client-redis-tower \
             --bin resource-redis-tower-mux -- --json \
             > "$results_dir/redis-tower-mux-matched.json"
           RESOURCE_PROFILE=matched-mux-resp2-v1 \
           REDIS_URL='redis://127.0.0.1:6481/?protocol=resp2' \
-          cargo run -p resource-bench --release \
+          cargo run --locked -p resource-bench --release \
             --no-default-features --features client-redis-rs \
             --bin resource-redis-rs -- --json \
             > "$results_dir/redis-rs-matched.json"
-          cargo run -p resource-bench --release \
+          cargo run --locked -p resource-bench --release \
             --no-default-features --features build-measure \
             --bin resource-build-measure -- --json \
             > "$results_dir/build-footprint.json"
-          cp Cargo.lock "$results_dir/Cargo.lock"
 
       - name: Validate resource probe correctness
         run: |
@@ -209,29 +215,11 @@ jobs:
             echo "invalid resource fixture unexpectedly passed validation" >&2
             exit 1
           fi
-          for result in \
-            "$results_dir/redis-tower.json" \
-            "$results_dir/redis-rs.json" \
-            "$results_dir/redis-tower-mux-matched.json" \
-            "$results_dir/redis-rs-matched.json" \
-            "$results_dir/fred.json"; do
-            jq -e -f "$probe_filter" "$result" >/dev/null
-          done
-          jq -e -s '
-            .[0].client == "redis-tower-mux" and .[1].client == "redis-rs"
-            and (.[0].config == .[1].config)
-            and (.[0].config.profile == "matched-mux-resp2-v1")
-            and ((.[0].policy | del(.client_path)) == (.[1].policy | del(.client_path)))
-          ' "$results_dir/redis-tower-mux-matched.json" \
-            "$results_dir/redis-rs-matched.json" >/dev/null
-          jq -e -f crates/resource-bench/validate-build-result.jq \
-            "$results_dir/build-footprint.json" >/dev/null
-          lock_sha256=$(sha256sum "$results_dir/Cargo.lock" | awk '{print $1}')
-          jq -e --arg lock_sha256 "$lock_sha256" \
-            '.cargo_lock_sha256 == $lock_sha256' \
-            "$results_dir/build-footprint.json" >/dev/null
+          python3 scripts/benchmarks/validate_resource_results.py \
+            --result-dir "$results_dir" --write-manifest
 
       - name: Upload resource probe results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: resource-footprint-${{ github.run_id }}
