@@ -277,6 +277,78 @@ async fn stream_consumer_pending_recovery_is_acked_only_on_advance() {
 }
 
 #[tokio::test]
+async fn stream_consumer_manual_ack_reaches_new_entries_after_recovery() {
+    let mut control = conn().await;
+    let group = "managed";
+    let keys = ["test:streams:manual:a", "test:streams:manual:b"];
+    for (streams, owner, claim_idle_ms) in [
+        (&keys[..1], "worker", None),
+        (&keys[..], "worker", None),
+        (&keys[..], "abandoned", Some(0)),
+    ] {
+        let mut pending = Vec::new();
+        for &key in streams {
+            control.execute(Del::new(key)).await.unwrap();
+            let id = control
+                .execute(XAdd::new(key).field("job", "old"))
+                .await
+                .unwrap();
+            control
+                .execute(XGroupCreate::new(key, group, "0"))
+                .await
+                .unwrap();
+            control
+                .execute(XReadGroup::new(group, owner, key))
+                .await
+                .unwrap();
+            pending.push((key.as_bytes().to_vec(), id));
+        }
+        let new_id = control
+            .execute(XAdd::new(keys[0]).field("job", "new"))
+            .await
+            .unwrap();
+        let consumer =
+            StreamConsumer::new(group, "worker", streams.iter().copied()).config(ConsumerConfig {
+                batch_size: 1,
+                block_ms: Some(500),
+                auto_ack: false,
+                claim_idle_ms,
+                create_group: false,
+            });
+        let mut deliveries = Box::pin(consumer.into_stream(conn().await));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Stream ordering can differ between RESP2 and RESP3.
+            while !pending.is_empty() {
+                let msg = deliveries.next().await.unwrap().unwrap();
+                let pos = pending
+                    .iter()
+                    .position(|(key, id)| msg.stream == *key && msg.id == *id)
+                    .expect("expected a previously unseen pending delivery");
+                pending.swap_remove(pos);
+            }
+            let msg = deliveries.next().await.unwrap().unwrap();
+            assert_eq!(msg.stream, keys[0]);
+            assert_eq!(msg.id, new_id);
+        })
+        .await
+        .expect("pending history blocked new entries");
+        for &key in streams {
+            let status = control
+                .execute(XPendingRange::new(key, group, "-", "+", 10))
+                .await
+                .unwrap();
+            assert_eq!(status.len(), if key == keys[0] { 2 } else { 1 });
+            assert_eq!(status[0].consumer, "worker");
+            assert_eq!(status[0].delivery_count, 2, "one original and one recovery");
+            if key == keys[0] {
+                assert_eq!(status[1].delivery_count, 1);
+            }
+            control.execute(Del::new(key)).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn stream_consumer_claimed_delivery_is_acked_only_on_advance() {
     let mut control = conn().await;
     let key = "test:streams:consumer:claimed_recovery";

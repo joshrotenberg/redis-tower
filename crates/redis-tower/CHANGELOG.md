@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- advance pending stream history per key so delayed manual acknowledgements
+  no longer prevent delivery of new entries. Recover claimed messages once
+  without incrementing the delivery count twice (#781)
 - defer managed stream-consumer automatic `XACK` until the caller advances
   past the delivered item, leaving it pending and recoverable if the stream is
   dropped before that point (#734)
