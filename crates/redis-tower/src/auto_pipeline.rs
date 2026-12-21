@@ -816,7 +816,8 @@ impl AutoPipelineService {
         config: AutoPipelineConfig,
         reconnect: AutoPipelineReconnectConfig,
     ) -> Result<Self, RedisError> {
-        Self::with_factory_inner(factory, config, reconnect, None).await
+        let start = Self::prepare_with_factory(factory, config, reconnect, None).await?;
+        Ok(start())
     }
 
     /// Create a factory-backed auto-pipeline service with lifecycle events.
@@ -831,7 +832,8 @@ impl AutoPipelineService {
         reconnect: AutoPipelineReconnectConfig,
         events: ConnectionEventBus,
     ) -> Result<Self, RedisError> {
-        Self::with_factory_inner(factory, config, reconnect, Some(events)).await
+        let start = Self::prepare_with_factory(factory, config, reconnect, Some(events)).await?;
+        Ok(start())
     }
 
     /// Create an explicitly maintenance-aware factory-backed service.
@@ -897,12 +899,15 @@ impl AutoPipelineService {
         Ok((service, handle))
     }
 
-    async fn with_factory_inner(
+    /// Connect without spawning. The cluster client can start and register
+    /// the worker under one lock, without holding it across network I/O.
+    #[doc(hidden)]
+    pub async fn prepare_with_factory(
         factory: impl ConnectionFactory,
         config: AutoPipelineConfig,
         reconnect: AutoPipelineReconnectConfig,
         event_bus: Option<ConnectionEventBus>,
-    ) -> Result<Self, RedisError> {
+    ) -> Result<impl FnOnce() -> Self, RedisError> {
         let factory: Arc<dyn ConnectionFactory> = Arc::new(factory);
         let conn = match connect_with_timeout(factory.as_ref(), reconnect.reconnect.connect_timeout)
             .await
@@ -921,13 +926,7 @@ impl AutoPipelineService {
             factory,
             reconnect: reconnect.reconnect,
         };
-        Ok(Self::from_parts(
-            Some(conn),
-            config,
-            source,
-            event_bus,
-            None,
-        ))
+        Ok(move || Self::from_parts(Some(conn), config, source, event_bus, None))
     }
 
     /// Create a factory-backed service without opening a connection yet.
@@ -1660,6 +1659,7 @@ async fn pipeline_worker(
             config.reconnect_on_readonly,
             &connection_health,
             &mut shutdown,
+            &rx,
         )
         .await;
 
@@ -2104,9 +2104,9 @@ fn is_readonly_frame(frame: &Frame) -> bool {
 /// whether to reconnect. All individual response channels are always notified
 /// before this returns.
 ///
-/// Once shutdown is requested, a batch whose callers have all dropped their
-/// response futures is abandoned rather than awaited: nobody can receive its
-/// replies, and with no response timeout they might never arrive. Dropping
+/// Once shutdown is requested and the queue is empty, a batch whose callers
+/// have all cancelled can be abandoned. No caller can receive its replies
+/// or needs the connection to drain a later request. Dropping
 /// the exchange part-way discards the connection, so a late reply can never
 /// be read as another request's response.
 #[allow(clippy::too_many_arguments)]
@@ -2118,6 +2118,7 @@ async fn flush_batch(
     reconnect_on_readonly: bool,
     connection_health: &ConnectionHealthPublisher,
     shutdown: &mut watch::Receiver<bool>,
+    queue: &mpsc::Receiver<WorkerRequest>,
 ) -> Result<(), PipelineFailure> {
     // A request can be accepted into the worker queue and then cancelled while
     // this worker waits out `batch_window`. `timeout_at` drops the response
@@ -2193,7 +2194,7 @@ async fn flush_batch(
                 return Err(PipelineFailure::CommandTimeout);
             }
         },
-        () = abandoned_during_shutdown(shutdown, &mut responders) => {
+        () = abandoned_during_shutdown(shutdown, &mut responders, queue) => {
             connection_health.set(false);
             return Err(PipelineFailure::Connection(RedisError::ConnectionClosed));
         }
@@ -2292,13 +2293,19 @@ impl Responder {
     }
 }
 
-/// Resolve once shutdown is requested and every caller in the batch has
-/// dropped its response future.
+/// Resolve when no queued work depends on the connection and all callers
+/// of the last batch have dropped their response futures.
 async fn abandoned_during_shutdown(
     shutdown: &mut watch::Receiver<bool>,
     responders: &mut [Responder],
+    queue: &mpsc::Receiver<WorkerRequest>,
 ) {
     wait_for_shutdown(shutdown).await;
+    // with_admission serializes every enqueue with shutdown. Once notified
+    // no more sends can succeed, and only this worker can dequeue.
+    if !queue.is_empty() {
+        std::future::pending::<()>().await;
+    }
     for responder in responders {
         responder.closed().await;
     }
@@ -4043,6 +4050,49 @@ mod tests {
         Frame::Array(Some(vec![Frame::BulkString(Some(
             bytes::Bytes::from_static(b"PING"),
         ))]))
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_drains_live_work_behind_an_abandoned_batch() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_util::codec::Framed;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let mut peer = Framed::new(peer, redis_tower_core::RespCodec::new());
+        let mut service = AutoPipelineService::new(
+            RedisConnection::from_stream(redis_tower_core::RedisStream::Tcp(stream)),
+            AutoPipelineConfig {
+                shed_load_on_full: true,
+                response_timeout: None,
+                ..AutoPipelineConfig::default()
+            },
+        );
+        let shutdown = service.shutdown_handle();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let first = service.call(ping());
+            assert_eq!(peer.next().await.unwrap().unwrap(), ping());
+            drop(first);
+            let waiting = service.call(ping());
+            assert_eq!(service.queue_depth(), 1);
+            let mut draining = Box::pin(shutdown.shutdown());
+            assert!(futures::poll!(&mut draining).is_pending());
+            tokio::task::yield_now().await;
+            peer.send(Frame::SimpleString("first".into()))
+                .await
+                .unwrap();
+            assert_eq!(peer.next().await.unwrap().unwrap(), ping());
+            peer.send(Frame::SimpleString("second".into()))
+                .await
+                .unwrap();
+            assert_eq!(waiting.await.unwrap(), Frame::SimpleString("second".into()));
+            draining.await;
+        })
+        .await
+        .expect("shutdown did not drain live work");
     }
 
     /// redis-database-mcp-rs#125: with no response timeout, a caller that

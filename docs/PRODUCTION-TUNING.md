@@ -762,12 +762,13 @@ Every Sentinel connect path, including the initial one, checks `ROLE` on the
 node a Sentinel names. When that node reports `slave` or `sentinel`, the client
 asks the next Sentinel in the list during the same attempt instead of trusting
 the first answer, so one stale Sentinel cannot pin the client to a replica.
-Connecting to a named node and checking its role are bounded together (two
-seconds per node, alongside the one-second budget per Sentinel query), so a
-hung former primary is skipped the same way. A
-node that refuses `ROLE` itself (for example an ACL user without the `role`
-command) is accepted on the Sentinel's word, as before verification existed;
-grant `+role` to such users if they should benefit from the check.
+Connection setup and role verification share a two-second budget per node,
+alongside a one-second budget per Sentinel query. Tune the node budget with
+`node_check_timeout` on the builder if TLS or authentication needs more time.
+A hung former primary is skipped the same way. Authentication failures and
+other server errors also skip the node. Discovery trusts the Sentinel's word
+only when ACLs deny `ROLE` or the command is disabled. Grant `+role` to
+enable verification for restricted users.
 
 Test the complete failure path under load:
 
@@ -925,11 +926,13 @@ requests are still queued or in flight, never for an idle client.
 `ClusterShutdownHandle` stops admission on every clone, keeps background and
 explicit topology refreshes from installing new node services, and drains and
 joins every per-node worker, including ones a refresh replaced and is still
-draining.
+draining. Aborting cancels background refreshes. Caller-owned refreshes and
+node handshakes return `ConnectionClosed` when next polled after abort.
 
-Draining waits for replies to requests that were already written. A batch whose
-callers all gave up is abandoned during shutdown, because nobody can receive
-its replies. A reply that a caller is still waiting for is bounded only by
+Draining waits for replies to requests that were already written. When
+the queue is empty, shutdown can discard a batch whose callers all gave up.
+Otherwise the worker needs the connection for queued requests. Waiting for
+a reply during graceful shutdown is bounded only by
 `AutoPipelineConfig::response_timeout`; without one, a node that stops
 answering can hold `shutdown()` open indefinitely. Hosts that must finish
 teardown on a deadline should call `shutdown_timeout(grace)` on either handle.

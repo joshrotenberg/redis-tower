@@ -154,6 +154,9 @@ impl Clone for MultiplexedClusterClient {
 #[derive(Default)]
 struct ClusterLifecycle {
     shutdown_requested: AtomicBool,
+    // Caller-owned refresh and redirect futures have no task handle. Signal
+    // them on abort, while still letting a graceful shutdown drain.
+    aborted: tokio::sync::watch::Sender<bool>,
     workers: Mutex<Vec<AutoPipelineShutdownHandle>>,
     /// The single-flight background refresh, so an abort can cancel a
     /// refresh stalled on a node that never finishes its handshake.
@@ -193,11 +196,37 @@ impl ClusterLifecycle {
         }
     }
 
-    /// Register a newly built per-node worker, forgetting finished ones.
-    fn track(&self, service: &AutoPipelineService) {
+    async fn until_abort<T>(
+        &self,
+        operation: impl Future<Output = Result<T, RedisError>>,
+    ) -> Result<T, RedisError> {
+        let mut aborted = self.aborted.subscribe();
+        tokio::select! {
+            biased;
+            _ = aborted.wait_for(|value| *value) => Err(RedisError::ConnectionClosed),
+            result = operation => result,
+        }
+    }
+
+    fn with_workers<'a>(services: impl Iterator<Item = &'a AutoPipelineService>) -> Self {
+        Self {
+            workers: Mutex::new(services.map(AutoPipelineService::shutdown_handle).collect()),
+            ..Self::default()
+        }
+    }
+
+    fn start_worker(
+        &self,
+        start: impl FnOnce() -> AutoPipelineService,
+    ) -> Result<AutoPipelineService, RedisError> {
+        // Shutdown sets the flag before taking its snapshot under this lock.
+        // It either sees this worker or prevents us from spawning it.
         let mut workers = self.workers.lock().unwrap();
+        self.ensure_running()?;
+        let service = start();
         workers.retain(|worker| !worker.is_finished());
         workers.push(service.shutdown_handle());
+        Ok(service)
     }
 
     fn snapshot(&self) -> Vec<AutoPipelineShutdownHandle> {
@@ -279,14 +308,16 @@ impl ClusterShutdownHandle {
 
     /// Stop admission and cancel every per-node worker without draining.
     ///
-    /// A background topology refresh still in progress is cancelled too, and
-    /// the workers it had already built are joined with the rest. Requests
+    /// Background refresh is cancelled. Caller-owned refreshes and new node
+    /// handshakes observe cancellation when polled. Every worker already
+    /// started is joined with the rest. Requests
     /// still queued or awaiting replies fail with
     /// [`RedisError::ConnectionClosed`]; commands already written may have
     /// executed. See
     /// [`AutoPipelineShutdownHandle::abort`](redis_tower::AutoPipelineShutdownHandle::abort).
     pub async fn abort(&self) {
         self.lifecycle.request_shutdown();
+        self.lifecycle.aborted.send_replace(true);
         self.lifecycle.cancel_refresh_task();
         self.refresh_gate.wait_until_idle().await;
         loop {
@@ -701,19 +732,19 @@ impl ClusterPubSubBackend {
             )
         };
 
+        let lifecycle = self
+            .lifecycle
+            .upgrade()
+            .ok_or(RedisError::ConnectionClosed)?;
         let service = build_node_service(
             &addr,
             false,
             pipeline_config,
             reconnect_config,
             self.connector.clone(),
+            Some(&lifecycle),
         )
         .await?;
-        let lifecycle = self
-            .lifecycle
-            .upgrade()
-            .ok_or(RedisError::ConnectionClosed)?;
-        lifecycle.track(&service);
         let mut inner = inner.write().await;
         if lifecycle.is_shutdown_requested() {
             drop(inner);
@@ -1174,6 +1205,7 @@ impl MultiplexedClusterClient {
                 pipeline_config.clone(),
                 reconnect_config.clone(),
                 connector,
+                None,
             )
             .await?;
             masters.insert(seed_addr.to_string(), svc);
@@ -1181,10 +1213,9 @@ impl MultiplexedClusterClient {
         }
 
         let read_routing = read_routing.unwrap_or_else(|| Arc::new(RoundRobinRouting::new()));
-        let lifecycle = Arc::new(ClusterLifecycle::default());
-        for service in masters.values().chain(replicas.values()) {
-            lifecycle.track(service);
-        }
+        let lifecycle = Arc::new(ClusterLifecycle::with_workers(
+            masters.values().chain(replicas.values()),
+        ));
 
         Ok(Self {
             inner: Arc::new(RwLock::new(Inner {
@@ -1359,6 +1390,15 @@ impl MultiplexedClusterClient {
                     .1
                     .push((index, frame));
             }
+        }
+
+        // A worker rejects an unshareable batch before writing it, but other
+        // nodes could already have applied their writes. Check the same
+        // per-connection transaction boundaries before starting any future.
+        for (_, entries) in groups.values() {
+            redis_tower::shared_connection_support::validate_shared_batch(
+                entries.iter().map(|(_, frame)| frame),
+            )?;
         }
 
         // Await every submitted node batch even if one fails. Returning early
@@ -1812,7 +1852,10 @@ impl MultiplexedClusterClient {
     pub async fn refresh_topology(&self) -> Result<(), RedisError> {
         let started = Instant::now();
         tracing::info!("cluster: topology refresh started");
-        let result = self.refresh_topology_inner().await;
+        let result = self
+            .lifecycle
+            .until_abort(self.refresh_topology_inner())
+            .await;
         let duration = started.elapsed();
         let outcome = match &result {
             Ok(stats) if stats.outcome() == ClusterTopologyRefreshOutcome::Partial => {
@@ -2489,17 +2532,22 @@ impl MultiplexedClusterClient {
             #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
             tls,
         );
-        let svc =
-            match build_node_service(addr, false, pipeline_config, reconnect_config, connector)
-                .await
-            {
-                Ok(service) => service,
-                Err(error) => {
-                    self.observe_node_error(addr, &error);
-                    return Err(error);
-                }
-            };
-        self.lifecycle.track(&svc);
+        let svc = match build_node_service(
+            addr,
+            false,
+            pipeline_config,
+            reconnect_config,
+            connector,
+            Some(&self.lifecycle),
+        )
+        .await
+        {
+            Ok(service) => service,
+            Err(error) => {
+                self.observe_node_error(addr, &error);
+                return Err(error);
+            }
+        };
         let mut inner = self.inner.write().await;
         if self.lifecycle.is_shutdown_requested() {
             drop(inner);
@@ -2888,6 +2936,7 @@ async fn build_node_services(
                 pipeline_config,
                 reconnect_config,
                 connector,
+                None,
             )
             .await?;
             Ok((addr, svc))
@@ -2940,15 +2989,11 @@ async fn build_node_services_best_effort(
                 pipeline_config,
                 reconnect_config,
                 connector,
+                lifecycle.as_deref(),
             )
             .await
             {
-                Ok(svc) => {
-                    if let Some(lifecycle) = &lifecycle {
-                        lifecycle.track(&svc);
-                    }
-                    Some((addr, svc))
-                }
+                Ok(svc) => Some((addr, svc)),
                 Err(e) => {
                     tracing::debug!(
                         addr,
@@ -2973,13 +3018,26 @@ async fn build_node_service(
     pipeline_config: AutoPipelineConfig,
     reconnect_config: AutoPipelineReconnectConfig,
     connector: ClusterNodeConnector,
+    lifecycle: Option<&ClusterLifecycle>,
 ) -> Result<AutoPipelineService, RedisError> {
     let factory = NodeConnectionFactory {
         addr: addr.to_string(),
         readonly,
         connector,
     };
-    AutoPipelineService::with_factory(factory, pipeline_config, reconnect_config).await
+    let Some(lifecycle) = lifecycle else {
+        return AutoPipelineService::with_factory(factory, pipeline_config, reconnect_config).await;
+    };
+    lifecycle.ensure_running()?;
+    let start = lifecycle
+        .until_abort(AutoPipelineService::prepare_with_factory(
+            factory,
+            pipeline_config,
+            reconnect_config,
+            None,
+        ))
+        .await?;
+    lifecycle.start_worker(start)
 }
 
 /// A [`ConnectionFactory`] that connects to a single node and optionally
@@ -3922,10 +3980,7 @@ mod observability_tests {
         include_node_in_metrics: bool,
     ) -> MultiplexedClusterClient {
         let recorder: Arc<dyn MetricsRecorder> = recorder;
-        let lifecycle = Arc::new(ClusterLifecycle::default());
-        for service in masters.values() {
-            lifecycle.track(service);
-        }
+        let lifecycle = Arc::new(ClusterLifecycle::with_workers(masters.values()));
         MultiplexedClusterClient {
             inner: Arc::new(RwLock::new(Inner {
                 topology,
@@ -4702,6 +4757,37 @@ mod observability_tests {
             }
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn abort_cancels_an_explicit_refresh_during_handshake() {
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seed = slots_seed(vec![stalled.local_addr().unwrap()]).await;
+        let client = test_client(
+            seed.clone(),
+            single_master_topology(&seed),
+            HashMap::new(),
+            Arc::new(RecordingMetrics::default()),
+            false,
+        );
+        let refreshing = client.clone();
+        let refresh = tokio::spawn(async move { refreshing.refresh_topology().await });
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), stalled.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        client.shutdown_handle().abort().await;
+        let result = tokio::time::timeout(Duration::from_secs(2), refresh)
+            .await
+            .expect("explicit refresh still waiting after abort")
+            .unwrap();
+        assert!(matches!(result, Err(RedisError::ConnectionClosed)));
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut received))
+            .await
+            .expect("handshake socket left open")
+            .unwrap();
+        assert!(client.lifecycle.snapshot().iter().all(|w| w.is_finished()));
     }
 
     /// Review finding: abort must not miss a worker that an unfinished
@@ -5650,6 +5736,49 @@ mod observability_tests {
         master_server.await.unwrap();
         replica_server.await.unwrap();
         assert!(!replica_saw_wire.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn cluster_pipeline_preflights_every_node_before_sending_any_batch() {
+        let (left, service_a, sent_a, server_a) = quiet_service().await;
+        let (right, service_b, sent_b, server_b) = quiet_service().await;
+        let topology = ClusterTopology::new(vec![
+            crate::topology::SlotRange {
+                start: 0,
+                end: 8191,
+                master: node_addr(&left),
+                replicas: Vec::new(),
+            },
+            crate::topology::SlotRange {
+                start: 8192,
+                end: 16_383,
+                master: node_addr(&right),
+                replicas: Vec::new(),
+            },
+        ]);
+        let mut client = test_client(
+            left.clone(),
+            topology,
+            HashMap::from([(left, service_a), (right, service_b)]),
+            Arc::new(RecordingMetrics::default()),
+            false,
+        );
+        assert!(slot_for_key(b"foo") >= 8192 && slot_for_key(b"bar") < 8192);
+        let result = PipelineExecutor::execute_pipeline(
+            &mut client,
+            vec![
+                array(vec![bulk("INCR"), bulk("foo")]),
+                array(vec![bulk("BLPOP"), bulk("bar"), bulk("0")]),
+            ],
+        )
+        .await;
+        client.shutdown().await;
+        server_a.await.unwrap();
+        server_b.await.unwrap();
+        assert!(!sent_a.load(Ordering::Relaxed) && !sent_b.load(Ordering::Relaxed));
+        assert!(
+            matches!(result, Err(RedisError::Redis(message)) if message.contains("ConnectionPool"))
+        );
     }
 
     #[tokio::test]

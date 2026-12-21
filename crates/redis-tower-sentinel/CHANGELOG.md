@@ -33,12 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   re-asked the first answering sentinel on every backoff attempt and failed
   permanently when that one sentinel was stale. An address already rejected in
   the pass is not dialed again. Connecting to a reported node and checking
-  its `ROLE` are bounded together (2 s), so a node that finishes setup but
-  never answers `ROLE` no longer stops discovery from reaching later sentinels
-- accept a node whose `ROLE` call is refused (for example an ACL user without
-  the `role` command) on the sentinel's word instead of treating it as a
-  replica, which previously made every ROLE-verified reconnect fail for such
-  users
+  its `ROLE` share a two-second budget per candidate. Set `node_check_timeout`
+  on the builder to adjust the budget for slower deployments
+- trust the sentinel when `ROLE` is disabled or denied by ACL. Authentication
+  failures and other server errors skip the node and try the next sentinel
 
 ## [0.1.4](https://github.com/joshrotenberg/redis-tower/compare/redis-tower-sentinel-v0.1.3...redis-tower-sentinel-v0.1.4) - 2026-10-01
 

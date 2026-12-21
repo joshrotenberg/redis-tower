@@ -67,6 +67,7 @@ const COMMANDS: &[(&[u8], &str, Unshareable)] = &[
     (b"BRPOP", "BRPOP", Unshareable::Blocking),
     (b"BRPOPLPUSH", "BRPOPLPUSH", Unshareable::Blocking),
     (b"BLMOVE", "BLMOVE", Unshareable::Blocking),
+    (b"BLMOVEM", "BLMOVEM", Unshareable::Blocking),
     (b"BLMPOP", "BLMPOP", Unshareable::Blocking),
     (b"BZPOPMIN", "BZPOPMIN", Unshareable::Blocking),
     (b"BZPOPMAX", "BZPOPMAX", Unshareable::Blocking),
@@ -201,7 +202,9 @@ pub(crate) fn validate_shared_request(frame: &Frame) -> Result<(), RedisError> {
 /// transaction, stalling every caller before replies can be checked.
 /// A batch that leaves `MULTI` or `WATCH` open, or that
 /// contains any other unshareable command, is rejected before it is sent.
-pub(crate) fn validate_shared_batch(frames: &[Frame]) -> Result<(), RedisError> {
+pub fn validate_shared_batch<'a>(
+    frames: impl IntoIterator<Item = &'a Frame>,
+) -> Result<(), RedisError> {
     let mut in_multi = false;
     let mut watching = false;
     for frame in frames {
@@ -321,9 +324,21 @@ pub(crate) fn session_check(frames: &[Frame]) -> Option<SessionCheck> {
     })
 }
 
+/// Redis processCommand calls discardTransaction before returning a cluster
+/// routing error for EXEC. The same errors on a queued command only dirty it.
+fn exec_ended_transaction(reply: &Frame) -> bool {
+    match reply {
+        Frame::Array(_) | Frame::Null => true,
+        Frame::Error(text) => matches!(
+            text.split(|&byte| byte == b' ').next().unwrap_or_default(),
+            b"MOVED" | b"ASK" | b"TRYAGAIN" | b"CLUSTERDOWN" | b"CROSSSLOT"
+        ),
+        _ => false,
+    }
+}
+
 /// Whether actual control replies leave MULTI or WATCH state at the caller's
-/// request boundary. Errors preserve existing state unless EXECABORT confirms
-/// that Redis discarded the transaction. Unknown replies fail closed.
+/// request boundary. An unrecognized error preserves the existing state.
 pub(crate) fn session_left_open(check: &SessionCheck, replies: &[Frame]) -> bool {
     let mut in_multi = false;
     let mut watching = false;
@@ -342,7 +357,7 @@ pub(crate) fn session_left_open(check: &SessionCheck, replies: &[Frame]) -> bool
                     && matches!(reply, Frame::SimpleString(text) if text.as_ref() == b"QUEUED") => {
             }
             SessionCommand::Exec
-                if (in_multi && matches!(reply, Frame::Array(_) | Frame::Null))
+                if (in_multi && exec_ended_transaction(reply))
                     || matches!(reply, Frame::Error(text) if text.starts_with(b"EXECABORT ")) =>
             {
                 in_multi = false;
@@ -401,6 +416,10 @@ mod tests {
         assert!(rejected(&["QUIT"]).contains("shutdown()"));
         assert!(rejected(&["CLIENT", "REPLY", "SKIP"]).contains("another caller"));
         assert!(rejected(&["BLPOP", "k", "0"]).contains("ConnectionPool"));
+        assert!(
+            rejected(&["blmovem", "src", "dst", "LEFT", "RIGHT", "2", "0"])
+                .contains("ConnectionPool")
+        );
         assert!(rejected(&["bzpopmin", "k", "0"]).contains("ConnectionPool"));
         assert!(rejected(&["WAIT", "1", "0"]).contains("ConnectionPool"));
         assert!(rejected(&["waitaof", "0", "1", "0"]).contains("ConnectionPool"));
@@ -602,12 +621,35 @@ mod tests {
             Frame::Array(None),
             Frame::Null,
             error(b"EXECABORT Transaction discarded"),
+            error(b"MOVED 1 127.0.0.1:6381"),
+            error(b"ASK 1 127.0.0.1:6381"),
+            error(b"TRYAGAIN Multiple keys request during rehashing of slot"),
+            error(b"CLUSTERDOWN The cluster is down"),
+            error(b"CROSSSLOT Keys in request don't hash to the same slot"),
         ] {
             assert!(!check(
                 &queued_unwatch,
                 &[reply(b"OK"), reply(b"OK"), reply(b"QUEUED"), end]
             ));
         }
+        // A redirect while queueing does not clear MULTI. An EXEC error
+        // without a successful MULTI does not prove that WATCH was cleared.
+        assert!(check(
+            &[cmd(&["MULTI"]), cmd(&["GET", "k"]), cmd(&["EXEC"])],
+            &[
+                reply(b"OK"),
+                error(b"MOVED 1 127.0.0.1:6381"),
+                error(b"NOPERM denied")
+            ]
+        ));
+        assert!(check(
+            &[cmd(&["WATCH", "k"]), cmd(&["MULTI"]), cmd(&["EXEC"])],
+            &[
+                reply(b"OK"),
+                error(b"NOPERM denied"),
+                error(b"MOVED 1 127.0.0.1:6381")
+            ]
+        ));
         let nested = [cmd(&["MULTI"]), cmd(&["MULTI"]), cmd(&["DISCARD"])];
         assert!(check(
             &nested,

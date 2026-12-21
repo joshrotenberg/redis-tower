@@ -18,9 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new node services, and joins every per-node worker, so a host whose router
   holds clones can still tear the client down deterministically
   (redis-developer/redis-database-mcp-rs#125). Workers a topology refresh
-  builds are registered as they are created, and `abort()` cancels a
-  background refresh still stalled on a node's handshake, so no worker built
-  by an unfinished refresh outlives an aborted shutdown
+  builds are registered as they are created. Aborting cancels background and
+  explicit refreshes and prevents late handshakes from starting more workers
 
 ### Changed
 
@@ -34,7 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - reject blocking commands and other commands that break a shared per-node
   connection (subscriptions, `MONITOR`, `RESET`, `HELLO`, `QUIT`, `CLIENT
   REPLY`, stand-alone `MULTI`/`EXEC`/`WATCH`) in `MultiplexedClusterClient`
-  before dispatch, as the standalone multiplexed client now does
+  before dispatch. Pipelines validate every node batch before sending any
+  writes, including those routed to a different node
 - move `MultiplexedClusterClient`'s keyless-command default node to a surviving
   master when a topology refresh prunes it; previously a failover or scale-in
   of the first-listed master made PING, INFO, DBSIZE, and other keyless

@@ -459,7 +459,7 @@ pub mod cache_support {
 /// [`MultiplexedClient`].
 #[doc(hidden)]
 pub mod shared_connection_support {
-    pub use crate::shared_connection::reject_blocking_command;
+    pub use crate::shared_connection::{reject_blocking_command, validate_shared_batch};
 }
 
 #[cfg(feature = "serde")]

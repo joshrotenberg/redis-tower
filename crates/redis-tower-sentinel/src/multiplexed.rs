@@ -123,6 +123,14 @@ impl MultiplexedSentinelClientBuilder {
         self
     }
 
+    /// Set the combined connection setup and ROLE timeout per candidate master.
+    /// Defaults to two seconds. Applies to initial discovery and rediscovery.
+    /// A timeout skips the candidate and moves on to the next sentinel.
+    pub fn node_check_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.config.node_check_timeout = Some(timeout);
+        self
+    }
+
     /// Publish connection and verified master-failover lifecycle events.
     ///
     /// Subscribe to the bus before connecting to observe the initial
@@ -211,6 +219,8 @@ impl MultiplexedSentinelClientBuilder {
     ///
     /// For production use with failover support, prefer
     /// [`connect_with_reconnect`](Self::connect_with_reconnect).
+    /// By default each candidate has two seconds for setup and `ROLE` combined.
+    /// If ACLs deny `ROLE` or it is disabled, discovery trusts the sentinel.
     pub async fn connect(
         self,
     ) -> Result<MultiplexedSentinelClient<AutoPipelineService>, RedisError> {
@@ -554,6 +564,8 @@ impl MultiplexedSentinelClient<AutoPipelineService> {
     /// Uses plain TCP without auth, and always routes every command to the
     /// master (`ReadPreference::Master`). For auth, TLS, or replica read
     /// routing, use [`Self::builder`].
+    /// By default each candidate has two seconds for setup and `ROLE` combined.
+    /// If ACLs deny `ROLE` or it is disabled, discovery trusts the sentinel.
     pub async fn connect(
         sentinel_addrs: &[impl AsRef<str>],
         master_name: &str,

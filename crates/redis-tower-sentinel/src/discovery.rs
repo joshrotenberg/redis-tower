@@ -56,6 +56,8 @@ pub struct SentinelConfig {
     pub(crate) sentinel_credentials: Option<Arc<dyn CredentialProvider>>,
     /// Credentials for authenticating to the Redis data node (master).
     pub(crate) node_credentials: Option<Arc<dyn CredentialProvider>>,
+    /// Combined connection setup and ROLE budget per candidate master.
+    pub(crate) node_check_timeout: Option<Duration>,
     /// RESP decode limits applied to every sentinel and data-node connection.
     pub(crate) resp_limits: RespLimits,
     /// TLS configuration for sentinel connections.
@@ -494,10 +496,11 @@ pub(crate) enum MasterRole {
     /// unrecognizable one: the sentinel that named it is stale or the
     /// failover is still in progress.
     Rejected(String),
-    /// `ROLE` itself was refused, for example for an ACL user without the
-    /// `role` command. The sentinel's answer is trusted, as discovery did
-    /// before ROLE verification, rather than locking that user out.
-    Unverified(String),
+    /// ROLE is disabled or denied by an ACL. Trust the sentinel for users
+    /// whose connections are otherwise usable.
+    Unverified(&'static str),
+    /// A server or authentication failure prevents verification.
+    Failed(&'static str),
 }
 
 /// Classify a `ROLE` reply for a node a sentinel named as the master.
@@ -507,7 +510,23 @@ pub(crate) fn classify_role_reply(frame: &Frame) -> MasterRole {
     }
     match frame {
         Frame::Error(message) => {
-            MasterRole::Unverified(String::from_utf8_lossy(message).into_owned())
+            // Only an unavailable command warrants trusting the sentinel.
+            // Avoid propagating arbitrary server text into logs.
+            const UNKNOWN: &[u8] = b"ERR unknown command ";
+            if message.starts_with(b"NOPERM ") {
+                MasterRole::Unverified("NOPERM")
+            } else if message
+                .get(..UNKNOWN.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(UNKNOWN))
+            {
+                MasterRole::Unverified("unknown command")
+            } else if message.starts_with(b"NOAUTH ") {
+                MasterRole::Failed("NOAUTH")
+            } else if message.starts_with(b"WRONGPASS ") {
+                MasterRole::Failed("WRONGPASS")
+            } else {
+                MasterRole::Failed("server error")
+            }
         }
         Frame::Array(Some(items)) => match items.first() {
             Some(Frame::BulkString(Some(role)) | Frame::SimpleString(role)) => {
@@ -550,9 +569,9 @@ const NODE_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 /// end the pass: the node is skipped and the next sentinel is asked, so a
 /// healthy sentinel later in the list still wins (redis-rs #2427). An address
 /// already rejected or unreachable in this pass is not dialed again when
-/// another sentinel repeats it. A node whose `ROLE` call is refused is
-/// accepted, see [`MasterRole::Unverified`]. Connecting to a reported node and
-/// checking its role are bounded together by [`NODE_CHECK_TIMEOUT`]; a node
+/// another sentinel repeats it. An ACL denial or disabled `ROLE` command
+/// permits fallback to the sentinel's answer. Connecting to a reported node and
+/// checking its role share a configurable budget (default [`NODE_CHECK_TIMEOUT`]). A node
 /// that does not finish in time is skipped and the next sentinel is asked.
 ///
 /// Returns the connection and the master's `"host:port"` address.
@@ -561,15 +580,7 @@ pub(crate) async fn connect_verified_master_once(
     master_name: &str,
     config: &SentinelConfig,
 ) -> Result<(RedisConnection, String), RedisError> {
-    verified_master_pass(sentinel_addrs, master_name, config, NODE_CHECK_TIMEOUT).await
-}
-
-async fn verified_master_pass(
-    sentinel_addrs: &[String],
-    master_name: &str,
-    config: &SentinelConfig,
-    node_check_timeout: Duration,
-) -> Result<(RedisConnection, String), RedisError> {
+    let node_check_timeout = config.node_check_timeout.unwrap_or(NODE_CHECK_TIMEOUT);
     let mut answered = false;
     let mut tried = std::collections::HashSet::new();
     let mut last_err: Option<RedisError> = None;
@@ -644,8 +655,13 @@ async fn verified_master_pass(
         };
         match role {
             MasterRole::Confirmed => return Ok((conn, master_addr)),
+            MasterRole::Failed(reason) => {
+                last_err = Some(RedisError::Redis(format!(
+                    "ROLE failed on {master_addr} for '{master_name}' ({reason})"
+                )));
+            }
             MasterRole::Unverified(reason) => {
-                tracing::debug!(
+                tracing::warn!(
                     addr = %master_addr,
                     master_name,
                     reason,
@@ -899,7 +915,19 @@ mod tests {
         ));
         assert_eq!(
             classify_role_reply(&Frame::Error(Bytes::from_static(b"NOPERM no role"))),
-            MasterRole::Unverified("NOPERM no role".into())
+            MasterRole::Unverified("NOPERM")
+        );
+        assert_eq!(
+            classify_role_reply(&Frame::Error(Bytes::from_static(
+                b"ERR Unknown command 'ROLE'"
+            ))),
+            MasterRole::Unverified("unknown command")
+        );
+        assert_eq!(
+            classify_role_reply(&Frame::Error(Bytes::from_static(
+                b"NOAUTH Authentication required"
+            ))),
+            MasterRole::Failed("NOAUTH")
         );
     }
 
@@ -978,6 +1006,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn role_errors_skip_unusable_masters() {
+        for message in [
+            b"NOAUTH Authentication required".as_slice(),
+            b"BUSY running script",
+            b"LOADING data",
+            b"WRONGPASS invalid password",
+        ] {
+            let unusable = spawn_node(Frame::Error(Bytes::from_static(message))).await;
+            let master = spawn_node(role("master")).await;
+            let sentinels = [
+                spawn_sentinel(&unusable).await,
+                spawn_sentinel(&master).await,
+            ];
+            let (_, addr) =
+                connect_verified_master_once(&sentinels, "mymaster", &SentinelConfig::default())
+                    .await
+                    .unwrap();
+            assert_eq!(addr, master, "{message:?}");
+        }
+    }
+
     /// A least-privilege ACL user may be denied `ROLE`; that must not lock it
     /// out of a master that discovery reached before ROLE checks existed.
     #[tokio::test]
@@ -1038,11 +1088,13 @@ mod tests {
         let started = std::time::Instant::now();
         let (_conn, addr) = tokio::time::timeout(
             Duration::from_secs(5),
-            verified_master_pass(
+            connect_verified_master_once(
                 &[first, second],
                 "mymaster",
-                &SentinelConfig::default(),
-                Duration::from_millis(200),
+                &SentinelConfig {
+                    node_check_timeout: Some(Duration::from_millis(200)),
+                    ..SentinelConfig::default()
+                },
             ),
         )
         .await

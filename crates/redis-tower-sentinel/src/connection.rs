@@ -75,6 +75,14 @@ impl SentinelConnectionBuilder {
         self
     }
 
+    /// Set the combined connection setup and ROLE timeout per candidate master.
+    /// Defaults to two seconds. Applies to initial discovery and rediscovery.
+    /// A timeout skips the candidate and moves on to the next sentinel.
+    pub fn node_check_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.config.node_check_timeout = Some(timeout);
+        self
+    }
+
     /// Set the TLS configuration for sentinel connections.
     ///
     /// When set, all connections to sentinel nodes use TLS. The hostname for
@@ -149,6 +157,8 @@ impl SentinelConnectionBuilder {
     ///
     /// The node each sentinel names is checked with `ROLE`; a node reporting
     /// a non-master role is skipped and the next sentinel is asked.
+    /// By default each candidate has two seconds for setup and `ROLE` combined.
+    /// If ACLs deny `ROLE` or it is disabled, discovery trusts the sentinel.
     pub async fn connect(self) -> Result<SentinelConnection, RedisError> {
         SentinelConnection::connect_with_config(
             self.sentinel_addrs,
@@ -270,6 +280,8 @@ impl SentinelConnection {
     /// authentication. For auth or TLS, use [`Self::builder`]. A node that a
     /// sentinel names but that reports a non-master `ROLE` is skipped in
     /// favor of the next sentinel's answer.
+    /// By default each candidate has two seconds for setup and `ROLE` combined.
+    /// If ACLs deny `ROLE` or it is disabled, discovery trusts the sentinel.
     pub async fn connect(
         sentinel_addrs: &[impl AsRef<str>],
         master_name: &str,

@@ -1,5 +1,8 @@
 //! Export redis-tower metrics through OpenTelemetry to stdout.
 //!
+//! The optional `otel` feature bridges `metrics` 0.24 to OpenTelemetry 0.33.
+//! The stdout exporter requires 0.33.2 or later to avoid a Chrono dependency.
+//!
 //! Run with:
 //!
 //! ```text

@@ -10,10 +10,10 @@
 all-features = true
 
 [advisories]
-# RustSec advisory database. Vulnerabilities, unmaintained, unsound, and
-# yanked crates are errors by default. Add an entry here -- with a comment
-# explaining the review decision -- only when an advisory has been assessed
-# and consciously accepted.
+# Keep unmaintained-crate notices enforced for transitive dependencies too;
+# cargo-deny 0.22 defaults to checking workspace crates only.
+unmaintained = "all"
+# Add an ignore only after the advisory has been assessed and accepted.
 ignore = [
   # pin-utils is unmaintained (upstream archived 2026-10-01); no vulnerability
   # is reported. It reaches only redis-tower-auth-aws, through

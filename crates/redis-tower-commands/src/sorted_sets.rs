@@ -22,6 +22,7 @@ use redis_tower_core::{Command, Frame, RedisError};
 use redis_tower_protocol::helpers::{array, bulk};
 
 use crate::CommandArg;
+use crate::reply;
 
 /// ZADD key score member \[score member ...\]
 ///
@@ -246,7 +247,7 @@ impl Command for ZRem {
 ///
 /// Returns the specified range of members in the sorted set stored at `key`,
 /// ordered from lowest to highest score. `start` and `stop` are zero-based
-/// indices, where -1 is the last element.
+/// indices, where -1 is the last element. Use [`ZRangeWithScores`] to include scores.
 #[derive(Clone)]
 pub struct ZRange {
     key: CommandArg,
@@ -305,6 +306,59 @@ impl Command for ZRange {
     }
 }
 
+/// ZRANGE key start stop WITHSCORES
+///
+/// Returns the specified range of members in the sorted set stored at `key`,
+/// ordered from lowest to highest score, including each member's score.
+///
+/// ```
+/// use redis_tower_commands::ZRangeWithScores;
+/// let first_ten = ZRangeWithScores::new("ranking", 0, 9);
+/// ```
+#[derive(Clone)]
+pub struct ZRangeWithScores {
+    key: CommandArg,
+    start: i64,
+    stop: i64,
+}
+
+impl ZRangeWithScores {
+    /// Create a new [`ZRangeWithScores`] command.
+    pub fn new(key: impl Into<CommandArg>, start: i64, stop: i64) -> Self {
+        Self {
+            key: key.into(),
+            start,
+            stop,
+        }
+    }
+}
+
+impl Command for ZRangeWithScores {
+    type Response = Vec<(Bytes, f64)>;
+
+    fn to_frame(&self) -> Frame {
+        array(vec![
+            bulk("ZRANGE"),
+            bulk(self.key.as_bytes()),
+            bulk(self.start.to_string()),
+            bulk(self.stop.to_string()),
+            bulk("WITHSCORES"),
+        ])
+    }
+
+    fn parse_response(&self, frame: Frame) -> Result<Self::Response, RedisError> {
+        parse_member_score_pairs(frame)
+    }
+
+    fn name(&self) -> &str {
+        "ZRANGE"
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+}
+
 /// ZSCORE key member
 ///
 /// Returns the score of `member` in the sorted set at `key`, or `None` if
@@ -337,24 +391,7 @@ impl Command for ZScore {
     }
 
     fn parse_response(&self, frame: Frame) -> Result<Self::Response, RedisError> {
-        match frame {
-            Frame::BulkString(Some(data)) => {
-                let s = String::from_utf8_lossy(&data);
-                let score = s
-                    .parse::<f64>()
-                    .map_err(|_| RedisError::UnexpectedResponse {
-                        expected: "float string",
-                        actual: format!("{s}"),
-                    })?;
-                Ok(Some(score))
-            }
-            Frame::Double(d) => Ok(Some(d)),
-            Frame::BulkString(None) | Frame::Null => Ok(None),
-            other => Err(RedisError::UnexpectedResponse {
-                expected: "bulk string, double, or null",
-                actual: format!("{other:?}"),
-            }),
-        }
+        reply::optional_double(&frame)
     }
 
     fn name(&self) -> &str {
@@ -442,21 +479,7 @@ impl Command for ZIncrBy {
     }
 
     fn parse_response(&self, frame: Frame) -> Result<Self::Response, RedisError> {
-        match frame {
-            Frame::BulkString(Some(data)) => {
-                let s = String::from_utf8_lossy(&data);
-                s.parse::<f64>()
-                    .map_err(|_| RedisError::UnexpectedResponse {
-                        expected: "float string",
-                        actual: format!("{s}"),
-                    })
-            }
-            Frame::Double(d) => Ok(d),
-            other => Err(RedisError::UnexpectedResponse {
-                expected: "bulk string or double",
-                actual: format!("{other:?}"),
-            }),
-        }
+        reply::double(&frame)
     }
 
     fn name(&self) -> &str {
@@ -620,53 +643,9 @@ impl Command for ZPopMin {
     }
 
     fn parse_response(&self, frame: Frame) -> Result<Self::Response, RedisError> {
-        match frame {
-            Frame::Array(Some(frames)) => {
-                if frames.len() % 2 != 0 {
-                    return Err(RedisError::UnexpectedResponse {
-                        expected: "even number of elements (member/score pairs)",
-                        actual: format!("array of length {}", frames.len()),
-                    });
-                }
-                frames
-                    .chunks(2)
-                    .map(|pair| {
-                        let member = match &pair[0] {
-                            Frame::BulkString(Some(data)) => data.clone(),
-                            other => {
-                                return Err(RedisError::UnexpectedResponse {
-                                    expected: "bulk string",
-                                    actual: format!("{other:?}"),
-                                });
-                            }
-                        };
-                        let score = match &pair[1] {
-                            Frame::BulkString(Some(data)) => {
-                                let s = String::from_utf8_lossy(data);
-                                s.parse::<f64>()
-                                    .map_err(|_| RedisError::UnexpectedResponse {
-                                        expected: "float string",
-                                        actual: format!("{s}"),
-                                    })?
-                            }
-                            Frame::Double(d) => *d,
-                            other => {
-                                return Err(RedisError::UnexpectedResponse {
-                                    expected: "bulk string or double",
-                                    actual: format!("{other:?}"),
-                                });
-                            }
-                        };
-                        Ok((member, score))
-                    })
-                    .collect()
-            }
-            Frame::Array(None) => Ok(Vec::new()),
-            other => Err(RedisError::UnexpectedResponse {
-                expected: "array",
-                actual: format!("{other:?}"),
-            }),
-        }
+        // Without COUNT both protocols reply with a flat `[member, score]`;
+        // with COUNT, RESP3 nests each pair (`[[member, score], ...]`).
+        parse_member_score_pairs(frame)
     }
 
     fn name(&self) -> &str {
@@ -712,53 +691,9 @@ impl Command for ZPopMax {
     }
 
     fn parse_response(&self, frame: Frame) -> Result<Self::Response, RedisError> {
-        match frame {
-            Frame::Array(Some(frames)) => {
-                if frames.len() % 2 != 0 {
-                    return Err(RedisError::UnexpectedResponse {
-                        expected: "even number of elements (member/score pairs)",
-                        actual: format!("array of length {}", frames.len()),
-                    });
-                }
-                frames
-                    .chunks(2)
-                    .map(|pair| {
-                        let member = match &pair[0] {
-                            Frame::BulkString(Some(data)) => data.clone(),
-                            other => {
-                                return Err(RedisError::UnexpectedResponse {
-                                    expected: "bulk string",
-                                    actual: format!("{other:?}"),
-                                });
-                            }
-                        };
-                        let score = match &pair[1] {
-                            Frame::BulkString(Some(data)) => {
-                                let s = String::from_utf8_lossy(data);
-                                s.parse::<f64>()
-                                    .map_err(|_| RedisError::UnexpectedResponse {
-                                        expected: "float string",
-                                        actual: format!("{s}"),
-                                    })?
-                            }
-                            Frame::Double(d) => *d,
-                            other => {
-                                return Err(RedisError::UnexpectedResponse {
-                                    expected: "bulk string or double",
-                                    actual: format!("{other:?}"),
-                                });
-                            }
-                        };
-                        Ok((member, score))
-                    })
-                    .collect()
-            }
-            Frame::Array(None) => Ok(Vec::new()),
-            other => Err(RedisError::UnexpectedResponse {
-                expected: "array",
-                actual: format!("{other:?}"),
-            }),
-        }
+        // Without COUNT both protocols reply with a flat `[member, score]`;
+        // with COUNT, RESP3 nests each pair (`[[member, score], ...]`).
+        parse_member_score_pairs(frame)
     }
 
     fn name(&self) -> &str {
@@ -999,24 +934,7 @@ impl Command for ZMScore {
         match frame {
             Frame::Array(Some(frames)) => frames
                 .into_iter()
-                .map(|f| match f {
-                    Frame::BulkString(Some(data)) => {
-                        let s = String::from_utf8_lossy(&data);
-                        let score =
-                            s.parse::<f64>()
-                                .map_err(|_| RedisError::UnexpectedResponse {
-                                    expected: "float string",
-                                    actual: format!("{s}"),
-                                })?;
-                        Ok(Some(score))
-                    }
-                    Frame::Double(d) => Ok(Some(d)),
-                    Frame::BulkString(None) | Frame::Null => Ok(None),
-                    other => Err(RedisError::UnexpectedResponse {
-                        expected: "bulk string, double, or null",
-                        actual: format!("{other:?}"),
-                    }),
-                })
+                .map(|f| reply::optional_double(&f))
                 .collect(),
             other => Err(RedisError::UnexpectedResponse {
                 expected: "array",
@@ -1504,72 +1422,7 @@ impl Command for ZMPop {
     }
 
     fn parse_response(&self, frame: Frame) -> Result<Self::Response, RedisError> {
-        match frame {
-            Frame::Array(Some(frames)) if frames.len() == 2 => {
-                let key = match &frames[0] {
-                    Frame::BulkString(Some(data)) => data.clone(),
-                    other => {
-                        return Err(RedisError::UnexpectedResponse {
-                            expected: "bulk string (key name)",
-                            actual: format!("{other:?}"),
-                        });
-                    }
-                };
-                let members = match &frames[1] {
-                    Frame::Array(Some(pairs)) => pairs
-                        .iter()
-                        .map(|pair| match pair {
-                            Frame::Array(Some(inner)) if inner.len() == 2 => {
-                                let member = match &inner[0] {
-                                    Frame::BulkString(Some(data)) => data.clone(),
-                                    other => {
-                                        return Err(RedisError::UnexpectedResponse {
-                                            expected: "bulk string (member)",
-                                            actual: format!("{other:?}"),
-                                        });
-                                    }
-                                };
-                                let score = match &inner[1] {
-                                    Frame::BulkString(Some(data)) => {
-                                        let s = String::from_utf8_lossy(data);
-                                        s.parse::<f64>().map_err(|_| {
-                                            RedisError::UnexpectedResponse {
-                                                expected: "float string",
-                                                actual: format!("{s}"),
-                                            }
-                                        })?
-                                    }
-                                    Frame::Double(d) => *d,
-                                    other => {
-                                        return Err(RedisError::UnexpectedResponse {
-                                            expected: "bulk string or double (score)",
-                                            actual: format!("{other:?}"),
-                                        });
-                                    }
-                                };
-                                Ok((member, score))
-                            }
-                            other => Err(RedisError::UnexpectedResponse {
-                                expected: "array of [member, score]",
-                                actual: format!("{other:?}"),
-                            }),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    other => {
-                        return Err(RedisError::UnexpectedResponse {
-                            expected: "array of member/score pairs",
-                            actual: format!("{other:?}"),
-                        });
-                    }
-                };
-                Ok(Some((key, members)))
-            }
-            Frame::Array(None) | Frame::Null | Frame::BulkString(None) => Ok(None),
-            other => Err(RedisError::UnexpectedResponse {
-                expected: "two-element array or null",
-                actual: format!("{other:?}"),
-            }),
-        }
+        parse_key_member_scores_or_null(frame)
     }
 
     fn name(&self) -> &str {
@@ -1813,23 +1666,6 @@ fn parse_member_array(frame: Frame) -> Result<Vec<Bytes>, RedisError> {
 /// Parse a WITHSCORES response (flat `[member, score, ...]` array in RESP2 or
 /// an array of `[member, score]` pairs in RESP3) into `Vec<(Bytes, f64)>`.
 fn parse_member_score_pairs(frame: Frame) -> Result<Vec<(Bytes, f64)>, RedisError> {
-    fn parse_score(frame: &Frame) -> Result<f64, RedisError> {
-        match frame {
-            Frame::BulkString(Some(data)) => {
-                let s = String::from_utf8_lossy(data);
-                s.parse::<f64>()
-                    .map_err(|_| RedisError::UnexpectedResponse {
-                        expected: "float string",
-                        actual: format!("{s}"),
-                    })
-            }
-            Frame::Double(d) => Ok(*d),
-            other => Err(RedisError::UnexpectedResponse {
-                expected: "bulk string or double",
-                actual: format!("{other:?}"),
-            }),
-        }
-    }
     fn parse_member(frame: &Frame) -> Result<Bytes, RedisError> {
         match frame {
             Frame::BulkString(Some(data)) => Ok(data.clone()),
@@ -1851,7 +1687,7 @@ fn parse_member_score_pairs(frame: Frame) -> Result<Vec<(Bytes, f64)>, RedisErro
                     .iter()
                     .map(|pair| match pair {
                         Frame::Array(Some(inner)) => {
-                            Ok((parse_member(&inner[0])?, parse_score(&inner[1])?))
+                            Ok((parse_member(&inner[0])?, reply::double(&inner[1])?))
                         }
                         other => Err(RedisError::UnexpectedResponse {
                             expected: "array of [member, score]",
@@ -1869,11 +1705,40 @@ fn parse_member_score_pairs(frame: Frame) -> Result<Vec<(Bytes, f64)>, RedisErro
             }
             frames
                 .chunks(2)
-                .map(|pair| Ok((parse_member(&pair[0])?, parse_score(&pair[1])?)))
+                .map(|pair| Ok((parse_member(&pair[0])?, reply::double(&pair[1])?)))
                 .collect()
         }
         other => Err(RedisError::UnexpectedResponse {
             expected: "array",
+            actual: format!("{other:?}"),
+        }),
+    }
+}
+
+/// A popped key and its `(member, score)` pairs.
+type KeyMemberScores = (Bytes, Vec<(Bytes, f64)>);
+
+/// Parse a ZMPOP/BZMPOP reply: `[key, [[member, score], ...]]`, or null when
+/// nothing was popped.
+fn parse_key_member_scores_or_null(frame: Frame) -> Result<Option<KeyMemberScores>, RedisError> {
+    match frame {
+        Frame::Array(Some(frames)) if frames.len() == 2 => {
+            let mut frames = frames.into_iter();
+            let key = match frames.next() {
+                Some(Frame::BulkString(Some(data))) => data,
+                other => {
+                    return Err(RedisError::UnexpectedResponse {
+                        expected: "bulk string (key name)",
+                        actual: format!("{other:?}"),
+                    });
+                }
+            };
+            let members = parse_member_score_pairs(frames.next().unwrap_or(Frame::Null))?;
+            Ok(Some((key, members)))
+        }
+        Frame::Array(None) | Frame::Null | Frame::BulkString(None) => Ok(None),
+        other => Err(RedisError::UnexpectedResponse {
+            expected: "two-element array or null",
             actual: format!("{other:?}"),
         }),
     }
@@ -1916,24 +1781,7 @@ impl Command for ZAddIncr {
     }
 
     fn parse_response(&self, frame: Frame) -> Result<Self::Response, RedisError> {
-        match frame {
-            Frame::BulkString(Some(data)) => {
-                let s = String::from_utf8_lossy(&data);
-                let score = s
-                    .parse::<f64>()
-                    .map_err(|_| RedisError::UnexpectedResponse {
-                        expected: "float string",
-                        actual: format!("{s}"),
-                    })?;
-                Ok(Some(score))
-            }
-            Frame::Double(d) => Ok(Some(d)),
-            Frame::BulkString(None) | Frame::Null => Ok(None),
-            other => Err(RedisError::UnexpectedResponse {
-                expected: "bulk string, double, or null",
-                actual: format!("{other:?}"),
-            }),
-        }
+        reply::optional_double(&frame)
     }
 
     fn name(&self) -> &str {
@@ -2358,72 +2206,7 @@ impl Command for BZMPop {
     }
 
     fn parse_response(&self, frame: Frame) -> Result<Self::Response, RedisError> {
-        match frame {
-            Frame::Array(Some(frames)) if frames.len() == 2 => {
-                let key = match &frames[0] {
-                    Frame::BulkString(Some(data)) => data.clone(),
-                    other => {
-                        return Err(RedisError::UnexpectedResponse {
-                            expected: "bulk string (key name)",
-                            actual: format!("{other:?}"),
-                        });
-                    }
-                };
-                let members = match &frames[1] {
-                    Frame::Array(Some(pairs)) => pairs
-                        .iter()
-                        .map(|pair| match pair {
-                            Frame::Array(Some(inner)) if inner.len() == 2 => {
-                                let member = match &inner[0] {
-                                    Frame::BulkString(Some(data)) => data.clone(),
-                                    other => {
-                                        return Err(RedisError::UnexpectedResponse {
-                                            expected: "bulk string (member)",
-                                            actual: format!("{other:?}"),
-                                        });
-                                    }
-                                };
-                                let score = match &inner[1] {
-                                    Frame::BulkString(Some(data)) => {
-                                        let s = String::from_utf8_lossy(data);
-                                        s.parse::<f64>().map_err(|_| {
-                                            RedisError::UnexpectedResponse {
-                                                expected: "float string",
-                                                actual: format!("{s}"),
-                                            }
-                                        })?
-                                    }
-                                    Frame::Double(d) => *d,
-                                    other => {
-                                        return Err(RedisError::UnexpectedResponse {
-                                            expected: "bulk string or double (score)",
-                                            actual: format!("{other:?}"),
-                                        });
-                                    }
-                                };
-                                Ok((member, score))
-                            }
-                            other => Err(RedisError::UnexpectedResponse {
-                                expected: "array of [member, score]",
-                                actual: format!("{other:?}"),
-                            }),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    other => {
-                        return Err(RedisError::UnexpectedResponse {
-                            expected: "array of member/score pairs",
-                            actual: format!("{other:?}"),
-                        });
-                    }
-                };
-                Ok(Some((key, members)))
-            }
-            Frame::Array(None) | Frame::Null | Frame::BulkString(None) => Ok(None),
-            other => Err(RedisError::UnexpectedResponse {
-                expected: "two-element array or null",
-                actual: format!("{other:?}"),
-            }),
-        }
+        parse_key_member_scores_or_null(frame)
     }
 
     fn name(&self) -> &str {
@@ -3378,6 +3161,34 @@ mod tests {
     fn zrevrange_parse_error_on_integer() {
         let cmd = ZRevRange::new("myzset", 0, -1);
         assert!(cmd.parse_response(Frame::Integer(1)).is_err());
+    }
+
+    #[test]
+    fn zrange_with_scores_preserves_binary_keys_and_members() {
+        let cmd = ZRangeWithScores::new(b"z\x00\xff", -2, -1);
+        assert_eq!(cmd.name(), "ZRANGE");
+        assert!(cmd.idempotent());
+        assert_eq!(
+            cmd.to_frame(),
+            array(vec![
+                bulk("ZRANGE"),
+                bulk(b"z\x00\xff"),
+                bulk("-2"),
+                bulk("-1"),
+                bulk("WITHSCORES")
+            ])
+        );
+        let member = Bytes::from_static(b"m\x00\xff");
+        for frame in [
+            array(vec![bulk(&member), bulk("1.5")]),
+            array(vec![array(vec![bulk(&member), Frame::Double(1.5)])]),
+        ] {
+            assert_eq!(
+                cmd.parse_response(frame).unwrap(),
+                vec![(member.clone(), 1.5)]
+            );
+        }
+        assert!(cmd.parse_response(array(vec![])).unwrap().is_empty());
     }
 
     #[test]

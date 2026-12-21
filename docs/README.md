@@ -41,7 +41,7 @@ If you are evaluating or adopting the project, start here:
   semantic corpus against a pinned redis-rs oracle and its normalization rules.
 - [Binary data and typed arguments](BINARY-DATA.md) explains byte ownership,
   exact Cluster routing, response types, and the per-family compatibility
-  inventory.
+  inventory. It also covers [migrating VLINKS to layered results](BINARY-DATA.md#vlinks-layered-results).
 - [RESP codec support and validation](PROTOCOL-TESTING.md) defines accepted and
   rejected wire forms, the fragmentation oracle, reviewed fuzz seeds, and
   mutation triage.

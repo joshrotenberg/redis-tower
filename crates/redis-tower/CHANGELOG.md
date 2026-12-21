@@ -65,7 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - stop graceful shutdown from waiting forever on an in-flight batch whose
   callers have all gone away; with no response timeout, one abandoned request
   to an unresponsive server made `AutoPipelineShutdownHandle::shutdown()` hang.
-  The batch is now abandoned and its connection discarded
+  The batch is abandoned only when no queued work needs the connection
 - warn about an `AutoPipelineService` dropped before `shutdown()` only when
   requests are still queued or in flight; idle, healthy teardown (for example
   a router releasing its clone after the owner's non-final `shutdown()`, or a
@@ -77,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - require `metrics` 0.24.4 for the `metrics` feature; the metrics layer uses
   `description:`/`unit:` macro arguments that 0.24.0–0.24.3 reject, so those
   versions satisfied the old requirement but failed to compile
+- report the first transaction queue error when `EXEC` fails on a standard
+  or cached multiplexed client (#784)
 
 ## [0.1.4](https://github.com/joshrotenberg/redis-tower/compare/redis-tower-v0.1.3...redis-tower-v0.1.4) - 2026-10-01
 
