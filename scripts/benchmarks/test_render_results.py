@@ -361,8 +361,28 @@ class ResultTests(unittest.TestCase):
                 require_samples=True,
             )
 
+    def test_checkpoint_rejects_hidden_errors_and_invalid_numbers(self) -> None:
+        spec = artifact_manifest.checkpoint_specs("matrix-only")[0]
+        raw = json.dumps(checkpoint_records(spec))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / spec["result_name"]
+            path.write_text(raw)
+            artifact_manifest._validate_checkpoint_result(root, spec)
+            for field in ('"errors": 8', '"extra": NaN', '"extra": 1e999', '"extra": ' + '9' * 400):
+                with self.subTest(field=field):
+                    path.write_text(raw.replace('"errors": 0', field + ', "errors": 0', 1))
+                    with self.assertRaises(artifact_manifest.ManifestError):
+                        artifact_manifest._validate_checkpoint_result(root, spec)
+
     def test_matrix_rejects_schema_alias_and_unit_corruption(self) -> None:
         mutations = (
+            ("schema", lambda row: row.update(schema_version=2.0)),
+            ("runs", lambda row: row.update(runs=3.0)),
+            ("errors", lambda row: row.update(errors=False)),
+            ("commands_per_batch", lambda row: row.update(commands_per_batch=True)),
+            ("total_ops", lambda row: row.update(total_ops=float(row["total_ops"]))),
+            ("sample numbering", lambda row: row["samples"][0].update(run=True)),
             ("client", lambda row: row.__setitem__("client", "WrongClient")),
             ("latency_unit", lambda row: row.__setitem__("latency_unit", "batch")),
             (
@@ -649,9 +669,29 @@ class ResultTests(unittest.TestCase):
             write_jsonl(path, records)
             self.assertEqual(render_results.validate_soak(path), records[-1])
 
+    def test_soak_rejects_duplicate_interval_and_summary_fields(self) -> None:
+        lines = [json.dumps(row) for row in soak_fixture()]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "soak.jsonl"
+            for index in (1, -1):
+                with self.subTest(index=index):
+                    corrupt = lines.copy()
+                    corrupt[index] = '{"errors": 8, ' + lines[index][1:]
+                    path.write_text("\n".join(corrupt))
+                    line = index % len(lines) + 1
+                    with self.assertRaisesRegex(render_results.ResultError, f"line {line}: .*duplicate field .*errors"):
+                        render_results.validate_soak(path)
+
     def test_four_hour_soak_rejects_corruptions(self) -> None:
         cases = {
             "metadata": (lambda rows: rows[0].__setitem__("payload_bytes", 16), "metadata payload"),
+            "boolean_backoff": (lambda rows: rows[0].update(error_backoff_ms=True), "metadata"),
+            "boolean_schema": (lambda rows: rows[1].update(schema_version=True), "schema"),
+            "boolean_interval": (lambda rows: rows[1].update(interval=True), "interval"),
+            "boolean_recovery": (lambda rows: rows[-1].update(recoveries_total=True), "summary"),
+            "float_count": (
+                lambda rows: rows[-1].update(errors=float(rows[-1]["errors"])), "summary"
+            ),
             "window": (lambda rows: rows[1].__setitem__("window_secs", 30.0), "60-second window"),
             "rate": (lambda rows: rows[1].__setitem__("ops_per_sec", 99.0), "does not match"),
             "rss": (lambda rows: rows[1].__setitem__("rss_bytes", 0), "positive RSS"),
@@ -1335,6 +1375,17 @@ class WeeklyResultValidationTests(unittest.TestCase):
             self.write_fixtures(root)
             self.assertEqual(self.validate(root, "standalone-bench"), 126)
             self.assertEqual(self.validate(root, "cluster-bench"), 90 + 18)
+
+    def test_weekly_rejects_hidden_sample_errors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.write_fixtures(root)
+            path = root / "cluster-bench-replica.json"
+            raw = path.read_text()
+            path.write_text(raw.replace('"run": 1', '"errors": 8, "run": 1', 1))
+            with self.assertRaisesRegex(validate_weekly_results.render_results.ResultError,
+                                        "duplicate field"):
+                self.validate(root, "cluster-bench")
 
     def test_each_artifact_rejects_incomplete_duplicate_or_extra_cells(self):
         mutations = {

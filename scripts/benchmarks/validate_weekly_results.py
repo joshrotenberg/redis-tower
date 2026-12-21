@@ -59,17 +59,9 @@ def validate_configuration(config: object, package: str) -> dict:
 def load_configuration(result_dir: Path, package: str) -> dict:
     path = result_dir / "configuration.json"
 
-    def unique_fields(pairs):
-        fields = {}
-        for key, value in pairs:
-            if key in fields:
-                raise render_results.ResultError("configuration contains a duplicate field")
-            fields[key] = value
-        return fields
-
     try:
-        config = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
-    except (OSError, ValueError) as error:
+        config = render_results.parse_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as error:
         raise render_results.ResultError(f"cannot read configuration {path}: {error}") from error
     return validate_configuration(config, package)
 
