@@ -96,7 +96,7 @@ jobs:
               2> benchmark-results/cluster-bench-replica.log
           fi
           python3 scripts/benchmarks/validate_weekly_results.py \
-            --recorded-config --result-dir benchmark-results --package ${{ matrix.package }}
+            --recorded-config --result-dir benchmark-results --package ${{ matrix.package }} --write-manifest
 
       - name: Upload benchmark results
         if: always()
