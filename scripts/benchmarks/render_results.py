@@ -57,10 +57,50 @@ class ResultError(ValueError):
     """A benchmark artifact is incomplete or internally inconsistent."""
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ResultError(f"duplicate field {key!r} in benchmark JSON")
+        fields[key] = value
+    return fields
+
+
+def _checked_integer(token: str) -> int:
+    # Counters remain exact integers, but computing rates converts them to float.
+    value = int(token)
+    try:
+        float(value)
+    except OverflowError as error:
+        raise ResultError("benchmark integer exceeds floating-point range") from error
+    return value
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ResultError(f"non-finite number {token!r} in benchmark JSON")
+    return value
+
+
+def parse_json(text: str) -> Any:
+    """Preserve evidence at every nesting level, including raw samples."""
+    return json.loads(
+        text, object_pairs_hook=_unique_fields, parse_int=_checked_integer,
+        parse_float=_finite_float,
+        parse_constant=_finite_float,
+    )
+
+
+def _matches_integer(value: Any, expected: int) -> bool:
+    # Python otherwise treats true, 1.0 and 1 as the same counter.
+    return type(value) is int and value == expected
+
+
 def load_records(path: Path) -> list[dict[str, Any]]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        value = parse_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as error:
         raise ResultError(f"cannot read {path}: {error}") from error
     if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
         raise ResultError(f"{path} must contain one JSON array of objects")
@@ -112,7 +152,7 @@ def validate_matrix(
         if key in actual:
             raise ResultError(f"{name} contains duplicate cell {key!r}")
         actual.add(key)
-        if row.get("schema_version") != 2:
+        if not _matches_integer(row.get("schema_version"), 2):
             raise ResultError(f"{name} cell {key!r} is not schema version 2")
         expected_client = CLIENT_VARIANTS.get(row["client_id"], row["client_id"])
         if row.get("client") != expected_client:
@@ -120,16 +160,16 @@ def validate_matrix(
                 f"{name} cell {key!r} has client={row.get('client')!r}, "
                 f"expected {expected_client!r}"
             )
-        if row.get("runs") != runs:
+        if not _matches_integer(row.get("runs"), runs):
             raise ResultError(
                 f"{name} cell {key!r} has runs={row.get('runs')!r}, expected {runs}"
             )
-        if row.get("errors") != 0:
+        if not _matches_integer(row.get("errors"), 0):
             raise ResultError(f"{name} cell {key!r} reports errors={row.get('errors')!r}")
         if type(row.get("total_commands")) is not int or row["total_commands"] <= 0:
             raise ResultError(f"{name} cell {key!r} has no successful commands")
         expected_commands_per_batch = commands_per_batch or 1
-        if row.get("commands_per_batch") != expected_commands_per_batch:
+        if not _matches_integer(row.get("commands_per_batch"), expected_commands_per_batch):
             raise ResultError(
                 f"{name} cell {key!r} has commands_per_batch="
                 f"{row.get('commands_per_batch')!r}, expected {expected_commands_per_batch}"
@@ -145,7 +185,7 @@ def validate_matrix(
             raise ResultError(f"{name} cell {key!r} has no successful batches")
         if row["total_commands"] != total_batches * expected_commands_per_batch:
             raise ResultError(f"{name} cell {key!r} batch/command totals disagree")
-        if row.get("total_ops") != total_batches:
+        if not _matches_integer(row.get("total_ops"), total_batches):
             raise ResultError(f"{name} cell {key!r} legacy total_ops alias disagrees")
         for metric in ("batches_per_sec_mean", "batches_per_sec_stddev"):
             value = row.get(metric)
@@ -233,7 +273,8 @@ def validate_samples(
         )
     if not all(isinstance(sample, dict) for sample in samples):
         raise ResultError(f"{name} cell {key!r} has a non-object raw sample")
-    if [sample.get("run") for sample in samples] != list(range(1, runs + 1)):
+    if any(not _matches_integer(sample.get("run"), index)
+           for index, sample in enumerate(samples, start=1)):
         raise ResultError(f"{name} cell {key!r} has invalid raw sample numbering")
 
     rates: list[float] = []
@@ -496,13 +537,16 @@ def _validate_rate(
 
 def validate_soak(path: Path) -> dict[str, Any]:
     try:
-        records = [
-            json.loads(line)
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-    except (OSError, json.JSONDecodeError) as error:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as error:
         raise ResultError(f"cannot read soak artifact {path}: {error}") from error
+    records = []
+    for number, line in enumerate(lines, start=1):
+        if line.strip():
+            try:
+                records.append(parse_json(line))
+            except (ValueError, RecursionError) as error:
+                raise ResultError(f"cannot read soak artifact {path} line {number}: {error}") from error
     if len(records) != 242 or not all(isinstance(record, dict) for record in records):
         raise ResultError(
             "four-hour soak must contain metadata, exactly 240 intervals, "
@@ -535,7 +579,8 @@ def validate_soak(path: Path) -> dict[str, Any]:
         "rss_accounting": "current_soak_process_resident_set",
     }
     for field, expected in expected_metadata.items():
-        if metadata.get(field) != expected:
+        value = metadata.get(field)
+        if value != expected or (type(expected) is int and type(value) is not int):
             raise ResultError(
                 f"soak metadata {field}={metadata.get(field)!r}, expected {expected!r}"
             )
@@ -551,9 +596,9 @@ def validate_soak(path: Path) -> dict[str, Any]:
     previous_elapsed = 0.0
     for index, record in enumerate(intervals, start=1):
         context = f"soak interval {index}"
-        if record.get("schema_version") != 1 or record.get("record_type") != "interval":
+        if not _matches_integer(record.get("schema_version"), 1) or record.get("record_type") != "interval":
             raise ResultError(f"{context} is not a schema-1 interval")
-        if record.get("interval") != index:
+        if not _matches_integer(record.get("interval"), index):
             raise ResultError(
                 f"soak interval sequence is discontinuous at {record.get('interval')!r}"
             )
@@ -666,10 +711,10 @@ def validate_soak(path: Path) -> dict[str, Any]:
             f"allowed_growth={allowed_rss_growth:.0f} bytes"
         )
 
-    if summary.get("schema_version") != 1 or summary.get("record_type") != "summary":
+    if not _matches_integer(summary.get("schema_version"), 1) or summary.get("record_type") != "summary":
         raise ResultError("soak artifact does not end with a schema-1 summary")
     for field, expected in totals.items():
-        if summary.get(field) != expected:
+        if not _matches_integer(summary.get(field), expected):
             raise ResultError(f"soak summary {field} does not equal interval totals")
     if summary["operations"] != summary["successes"]:
         raise ResultError("soak summary violates operations=successes")
@@ -700,7 +745,7 @@ def validate_soak(path: Path) -> dict[str, Any]:
     if not _nonnegative_integer(summary.get("rss_bytes")) or summary["rss_bytes"] == 0:
         raise ResultError("soak summary has no positive RSS sample")
     for field in lifecycle_fields:
-        if summary.get(f"{field}_total") != lifecycle_totals[field]:
+        if not _matches_integer(summary.get(f"{field}_total"), lifecycle_totals[field]):
             raise ResultError(f"soak summary {field} total does not match intervals")
     return summary
 

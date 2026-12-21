@@ -150,6 +150,9 @@ Before upload, the weekly job validates the exact configured comparison matrix:
 cells, and 18 master/strict-replica GET cells, with three raw samples per cell.
 Missing, extra or duplicate cells, incorrect client identities, nonzero errors,
 missing samples and inconsistent counts, rates or latency summaries fail the job.
+Weekly and publication results, including raw samples and soak records, reject
+duplicate JSON fields and non-finite numbers. Write counts and run numbers as
+JSON integers. A repeated `errors` field can otherwise hide a failed operation.
 The validator reuses the publication accounting and measured-window checks;
 it writes `weekly-manifest.json` only after both the inventory and the measurements
 pass. The manifest records the package, source commit, byte counts and SHA-256
