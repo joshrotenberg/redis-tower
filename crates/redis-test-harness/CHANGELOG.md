@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- allocate automatic Cluster client and bus ports in disjoint blocks below
+  the default Linux ephemeral range, reducing bind races during startup
 - make back-to-back Cluster fixtures use fresh automatic port blocks and wait
   for process exit before removing their working directories; allow slower
   cleanup and report surviving PIDs and busy ports when it times out
