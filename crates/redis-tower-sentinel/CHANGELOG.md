@@ -32,9 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names reports a non-master role; ROLE-verified reconnects previously
   re-asked the first answering sentinel on every backoff attempt and failed
   permanently when that one sentinel was stale. An address already rejected in
-  the pass is not dialed again. Connecting to a reported node and checking
-  its `ROLE` share a two-second budget per candidate. Set `node_check_timeout`
-  on the builder to adjust the budget for slower deployments
+  the pass is not dialed again. On discovery and rediscovery, credential
+  lookup, connection setup (including TLS) and `ROLE` share a two-second
+  budget per candidate. Set `node_check_timeout` on the builder to adjust
+  the budget for slower deployments
 - trust the sentinel when `ROLE` is disabled or denied by ACL. Authentication
   failures and other server errors skip the node and try the next sentinel
 

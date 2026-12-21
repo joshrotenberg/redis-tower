@@ -751,9 +751,9 @@ impl Drop for WorkerHandle {
             .unwrap_or(false);
         if unfinished && !self.control.is_idle() {
             warn!(
-                "AutoPipelineService dropped while requests were still queued or in flight; \
-                 the worker finishes them in the background, but nothing awaits it. \
-                 Call shutdown() or AutoPipelineShutdownHandle::shutdown() to wait for them"
+                "AutoPipelineService dropped with queued or in-flight requests. \
+                 The worker may abandon a final batch with no remaining callers. \
+                 Call shutdown() or AutoPipelineShutdownHandle::shutdown() to await the worker"
             );
         }
     }
@@ -4235,7 +4235,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|message| message.contains("nothing awaits it"))
+                .filter(|message| message.contains("AutoPipelineService dropped"))
                 .count()
         }
     }

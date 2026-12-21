@@ -152,6 +152,38 @@ async fn service_call_quarantines_unsupported_response_before_returning_transpor
 }
 
 #[tokio::test]
+async fn attribute_after_push_quarantines_pipeline_before_typed_conversion() {
+    use redis_tower_core::FromFrame;
+    use std::collections::HashMap;
+
+    // A host-built attribute can convert into a map. It must never become
+    // the reply to the second request on the wire.
+    let metadata = Frame::Attribute(vec![(bulk("ttl"), Frame::Integer(1))]);
+    let map = HashMap::<String, i64>::from_frame(metadata).unwrap();
+    assert_eq!(map["ttl"], 1);
+
+    let (mut connection, server) = fake_connection(
+        b"+FIRST\r\n>2\r\n+notice\r\n:1\r\n|1\r\n+ttl\r\n:1\r\n-ERR refused\r\n+NEXT\r\n".to_vec(),
+        2,
+        ConnectionConfig::new(),
+    )
+    .await;
+    let mut pushes = connection.subscribe_pushes();
+    let error = timeout(
+        DEADLINE,
+        connection.execute_pipeline(vec![RawPing.to_frame(); 2]),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_unsupported(error);
+    assert!(matches!(pushes.try_recv(), Ok(Frame::Push(_))));
+    assert!(pushes.try_recv().is_err());
+    assert_closed(&mut connection).await;
+    timeout(DEADLINE, server).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn pipeline_rejects_unsupported_second_reply_without_reusing_the_tail() {
     let (mut connection, server) = fake_connection(
         b"+FIRST\r\n*?\r\n:1\r\n.\r\n+SECOND\r\n+THIRD\r\n".to_vec(),

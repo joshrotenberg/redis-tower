@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ConnectionPool<RedisConnection>::checkout` for exclusive WATCH, read and
+  transaction retries, with verified release or retirement on drop (#783)
 - declarative connection-local setup retained by built-in address, URL, and
   credential factories across standalone reconnects
 - `AutoPipelineShutdownHandle::shutdown_timeout(grace)` and `abort()`, plus
@@ -71,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a router releasing its clone after the owner's non-final `shutdown()`, or a
   service dropped before its worker first ran) no longer logs a spurious
   warning
+- advance pending stream history per key so delayed manual acknowledgements
+  no longer prevent delivery of new entries. Recover claimed messages once
+  without incrementing the delivery count twice (#781)
 - defer managed stream-consumer automatic `XACK` until the caller advances
   past the delivered item, leaving it pending and recoverable if the stream is
   dropped before that point (#734)

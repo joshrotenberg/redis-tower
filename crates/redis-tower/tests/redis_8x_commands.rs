@@ -195,6 +195,48 @@ async fn redis_8_4_string_commands() {
         .expect("DIGEST should return a digest for a string key");
     assert!(!digest.is_empty());
     let digest = String::from_utf8(digest.to_vec()).expect("DIGEST should be hexadecimal UTF-8");
+    let unchanged = conn
+        .execute(Set::new(&first, "wrong").if_eq("other").with_outcome())
+        .await
+        .unwrap();
+    assert!(!unchanged.is_applied());
+    let same_digest = conn
+        .execute(
+            Set::new(&first, "wrong")
+                .if_digest_ne(&digest)
+                .unwrap()
+                .get()
+                .with_outcome(),
+        )
+        .await
+        .unwrap();
+    assert!(!same_digest.is_applied());
+    assert_eq!(
+        same_digest.previous,
+        SetPreviousValue::Value(Bytes::from_static(b"alpha"))
+    );
+    let changed = conn
+        .execute(
+            Set::new(&first, "updated")
+                .keep_ttl()
+                .if_digest_eq(digest.to_ascii_uppercase())
+                .unwrap()
+                .get()
+                .with_outcome(),
+        )
+        .await
+        .unwrap();
+    assert!(changed.is_applied());
+    assert_eq!(
+        conn.execute(Get::new(&first)).await.unwrap(),
+        Some(Bytes::from_static(b"updated"))
+    );
+    assert!(
+        conn.execute(Set::new(&first, "alpha").if_ne("alpha").with_outcome())
+            .await
+            .unwrap()
+            .is_applied()
+    );
     assert!(
         conn.execute(DelEx::new(&first).if_digest_eq(digest))
             .await

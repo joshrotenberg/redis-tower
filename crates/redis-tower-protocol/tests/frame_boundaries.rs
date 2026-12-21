@@ -247,6 +247,67 @@ fn fixed_attributes_remain_unsupported_even_when_nested() {
     }
 }
 
+// One complete push followed by an unsupported reply and another command's
+// response. Fragmentation must never turn the prefix into a successful reply.
+const PREFIXED_REPLIES: &[&[u8]] = &[
+    b"|0\r\n|1\r\n+ttl\r\n:1\r\n-ERR refused\r\n",
+    b"|1\r\n+id\r\n:7\r\n>2\r\n+invalidate\r\n*1\r\n+k\r\n",
+    b"*2\r\n:1\r\n%1\r\n+k\r\n|0\r\n~1\r\n+v\r\n",
+    // Rejection occurs at the first unsupported token. Wrap streams in
+    // fixed frames so the scanner reaches different nesting states first.
+    b"~2\r\n:1\r\n*1\r\n$?\r\n;3\r\na\0b\r\n;0\r\n",
+    b"%1\r\n+k\r\n~?\r\n:1\r\n.\r\n",
+    b">2\r\n+notice\r\n%?\r\n+unpaired\r\n.\r\n",
+];
+
+proptest::proptest! {
+    #[test]
+    fn unsupported_replies_after_a_push_keep_alignment(
+        widths in proptest::collection::vec(1usize..32, 1..24)
+    ) {
+        let push = b">2\r\n+notice\r\n:1\r\n";
+        for &reply in PREFIXED_REPLIES {
+            let wire = [push.as_slice(), reply, b"+NEXT\r\n"].concat();
+            let mut decoder = codec(1024, 16);
+            let mut input = BytesMut::new();
+            let mut consumed = 0;
+            let mut end = 0;
+            let mut rejected = false;
+            for width in widths.iter().cycle() {
+                let next = (end + width).min(wire.len());
+                input.extend_from_slice(&wire[end..next]);
+                end = next;
+                loop {
+                    match decoder.decode(&mut input) {
+                        Ok(Some(frame)) => {
+                            assert_eq!(consumed, 0, "a second frame escaped");
+                            assert_eq!(frame, Frame::Push(vec![
+                                Frame::SimpleString(Bytes::from_static(b"notice")), Frame::Integer(1)
+                            ]));
+                            consumed = push.len();
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            assert_unsupported(error);
+                            rejected = true;
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(&input[..], &wire[consumed..end]);
+                if rejected || end == wire.len() {
+                    break;
+                }
+            }
+            assert!(rejected);
+            assert_eq!(consumed, push.len());
+            input.extend_from_slice(&wire[end..]);
+            assert_unsupported(decoder.decode(&mut input).unwrap_err());
+            assert_eq!(&input[..], &wire[consumed..]);
+        }
+    }
+}
+
 #[test]
 fn protocol_looking_binary_payloads_are_not_scanned_as_frames() {
     let payload = b"\xff\0*?\r\n|?\r\n;3\r\n.\r\n$4096\r\n*1\r\n%1\r\n";

@@ -514,7 +514,8 @@ pub use pipeline::{Pipeline, PipelineExecutor, PipelineResults};
 pub use pool::{
     ConnectionPool, DispatchStrategy, HealthProbe, HealthProbeKind, HealthProbeResult,
     HealthProberConfig, HealthProberHandle, IdleReaperHandle, PingHealthProbe, PoolConfig,
-    PoolHealthState, PoolStats, RedisRole, ReplicationLagHealthProbe, RoleHealthProbe,
+    PoolHealthState, PoolStats, PooledConnection, RedisRole, ReplicationLagHealthProbe,
+    RoleHealthProbe,
 };
 pub use pubsub::{
     BinaryPubSubConnection, BinaryPubSubMessage, KeyspaceEvent, KeyspaceEventStream, MessageKind,
