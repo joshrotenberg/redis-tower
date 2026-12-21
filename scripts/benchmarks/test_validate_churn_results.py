@@ -20,6 +20,18 @@ def reports():
     return json.loads(FIXTURE.read_text(encoding="utf-8"))
 
 
+def without_churn_successes():
+    rows = reports()
+    for row in rows:
+        row.update(churn_successes=0, churn_error_rate_pct=100 / 901,
+                   time_to_first_success_ms_mean=35.0)
+        for tail in ("p99", "p999"):
+            row[f"churn_{tail}_us_mean"] = None
+            row[f"{tail}_delta_us_mean"] = None
+            row[f"{tail}_delta_pct_mean"] = None
+    return rows
+
+
 class EvidenceTests(unittest.TestCase):
     def test_keepalive_probe_support_depends_on_the_producer_platform(self):
         rows = reports()
@@ -60,7 +72,7 @@ class EvidenceTests(unittest.TestCase):
         for key in keys[:-1]:
             row = row[key]
         row[keys[-1]] = value
-        with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+        with self.subTest(index=index, field=field, value=value), self.assertRaises(ValueError):
             churn.validate(rows, **EXPECTED)
 
     def test_matched_identity_and_event(self):
@@ -113,14 +125,54 @@ class EvidenceTests(unittest.TestCase):
             row["churn_failures"]["client"] = 0
         churn.validate(rows, **EXPECTED)
 
-    def test_zero_churn_samples_keep_null_tails(self):
+    def test_one_failure_cannot_span_two_timestamps(self):
+        for index in (0, 1):
+            self.reject("error_window_ms_mean", 14.5, index)
+
+    def test_multiple_failures_can_share_a_timestamp_or_follow_an_early_success(self):
         rows = reports()
-        for row in rows:
-            row.update(churn_successes=0, churn_error_rate_pct=100 / 901)
-            for tail in ("p99", "p999"):
-                row[f"churn_{tail}_us_mean"] = None
-                row[f"{tail}_delta_us_mean"] = None
-                row[f"{tail}_delta_pct_mean"] = None
+        row = rows[0]
+        row.update(churn_errors=2, dropped_ops=2, churn_error_rate_pct=200 / 1702)
+        row["churn_failures"]["client"] = 2
+        for span in (0.0, 14.5):
+            with self.subTest(span=span):
+                row["error_window_ms_mean"] = span
+                churn.validate(rows, **EXPECTED)
+
+    def test_only_success_must_cover_the_error_window_and_recovery(self):
+        rows = without_churn_successes()
+        row = rows[1]
+        row.update(recovery_successes=1, churn_error_rate_pct=50.0,
+                   recovery_after_error_ms_mean=40.0)
+        with self.assertRaisesRegex(ValueError, "first success"):
+            churn.validate(rows, **EXPECTED)
+
+        # Two errors, then the only success. Allow rounding when adding milliseconds.
+        row.update(churn_errors=2, dropped_ops=2, churn_error_rate_pct=200 / 3,
+                   error_window_ms_mean=32.1, recovery_after_error_ms_mean=4.2,
+                   time_to_first_success_ms_mean=36.3)
+        row["churn_failures"]["client"] = 2
+        churn.validate(rows, **EXPECTED)
+        row["time_to_first_success_ms_mean"] = 36.2
+        with self.assertRaisesRegex(ValueError, "first success"):
+            churn.validate(rows, **EXPECTED)
+
+    def test_first_success_cannot_precede_recovery_without_churn_successes(self):
+        rows = without_churn_successes()
+        # At least 110 - 81 ms elapsed between the trigger and recovery.
+        rows[0]["time_to_first_success_ms_mean"] = 29.0
+        churn.validate(rows, **EXPECTED)
+        rows[0]["time_to_first_success_ms_mean"] = 28.999
+        with self.assertRaisesRegex(ValueError, "recovery phase"):
+            churn.validate(rows, **EXPECTED)
+
+    def test_success_can_coincide_with_the_trigger_and_last_error(self):
+        rows = reports()
+        rows[0].update(time_to_first_success_ms_mean=0.0, recovery_after_error_ms_mean=0.0)
+        churn.validate(rows, **EXPECTED)
+
+    def test_zero_churn_samples_keep_null_tails(self):
+        rows = without_churn_successes()
         churn.validate(rows, **EXPECTED)
         rows[0]["churn_p99_us_mean"] = 0
         with self.assertRaises(ValueError):

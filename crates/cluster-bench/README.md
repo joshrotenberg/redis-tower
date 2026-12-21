@@ -193,6 +193,19 @@ files for diagnosis. A client with no churn successes must report null churn
 tails and deltas. Missing redis-rs hooks must remain null. Configured
 protocols and policies can differ under client defaults.
 
+A positive first-to-last error window requires at least two failed operations.
+Multiple failures can share a timestamp. If a post-trigger error occurs and
+only one operation succeeds across churn and recovery, that success must
+also mark recovery from the last error. Its time from the trigger must cover
+the error window plus the recovery delay. With more successes, the first can
+precede the last error.
+
+If no request succeeds during churn, the first success must come from the
+recovery phase. Both scenarios confirm the trigger before observing
+convergence and start recovery after the event ends. The first success
+must therefore take at least `event_duration_ms_mean - topology_convergence_ms_mean`
+from the trigger.
+
 A file alone cannot establish the process deadline, teardown, wire protocol,
 or which node answered a particular request. For a bounded smoke, record the
 outer time limit and reject timeouts, nonzero exits, missing windows and
