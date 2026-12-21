@@ -1,0 +1,23 @@
+// Scripting commands. Track A.
+syntax = "proto3";
+
+package redistower.v1;
+
+import "redistower/v1/common.proto";
+
+service Scripting {
+  // EVAL script numkeys [key ...] [arg ...]
+  rpc Eval(EvalRequest) returns (EvalResponse);
+}
+
+message EvalRequest {
+  string script = 1;
+  // Keys and arguments are separate fields, so `numkeys` has no counterpart.
+  repeated bytes keys = 2;
+  repeated bytes args = 3;
+}
+
+message EvalResponse {
+  // A script can return anything, so this is the dynamic `Value`.
+  Value result = 1;
+}

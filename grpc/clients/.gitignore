@@ -1,0 +1,6 @@
+# Generated stubs, tool installs and run output. Nothing generated is committed.
+python/.venv/
+python/gen/
+go/gen/
+go/.bin/
+out/
