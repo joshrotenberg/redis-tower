@@ -247,7 +247,7 @@ impl Command for ZRem {
 ///
 /// Returns the specified range of members in the sorted set stored at `key`,
 /// ordered from lowest to highest score. `start` and `stop` are zero-based
-/// indices, where -1 is the last element.
+/// indices, where -1 is the last element. Use [`ZRangeWithScores`] to include scores.
 #[derive(Clone)]
 pub struct ZRange {
     key: CommandArg,
@@ -295,6 +295,59 @@ impl Command for ZRange {
                 actual: format!("{other:?}"),
             }),
         }
+    }
+
+    fn name(&self) -> &str {
+        "ZRANGE"
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+}
+
+/// ZRANGE key start stop WITHSCORES
+///
+/// Returns the specified range of members in the sorted set stored at `key`,
+/// ordered from lowest to highest score, including each member's score.
+///
+/// ```
+/// use redis_tower_commands::ZRangeWithScores;
+/// let first_ten = ZRangeWithScores::new("ranking", 0, 9);
+/// ```
+#[derive(Clone)]
+pub struct ZRangeWithScores {
+    key: CommandArg,
+    start: i64,
+    stop: i64,
+}
+
+impl ZRangeWithScores {
+    /// Create a new [`ZRangeWithScores`] command.
+    pub fn new(key: impl Into<CommandArg>, start: i64, stop: i64) -> Self {
+        Self {
+            key: key.into(),
+            start,
+            stop,
+        }
+    }
+}
+
+impl Command for ZRangeWithScores {
+    type Response = Vec<(Bytes, f64)>;
+
+    fn to_frame(&self) -> Frame {
+        array(vec![
+            bulk("ZRANGE"),
+            bulk(self.key.as_bytes()),
+            bulk(self.start.to_string()),
+            bulk(self.stop.to_string()),
+            bulk("WITHSCORES"),
+        ])
+    }
+
+    fn parse_response(&self, frame: Frame) -> Result<Self::Response, RedisError> {
+        parse_member_score_pairs(frame)
     }
 
     fn name(&self) -> &str {
@@ -3108,6 +3161,34 @@ mod tests {
     fn zrevrange_parse_error_on_integer() {
         let cmd = ZRevRange::new("myzset", 0, -1);
         assert!(cmd.parse_response(Frame::Integer(1)).is_err());
+    }
+
+    #[test]
+    fn zrange_with_scores_preserves_binary_keys_and_members() {
+        let cmd = ZRangeWithScores::new(b"z\x00\xff", -2, -1);
+        assert_eq!(cmd.name(), "ZRANGE");
+        assert!(cmd.idempotent());
+        assert_eq!(
+            cmd.to_frame(),
+            array(vec![
+                bulk("ZRANGE"),
+                bulk(b"z\x00\xff"),
+                bulk("-2"),
+                bulk("-1"),
+                bulk("WITHSCORES")
+            ])
+        );
+        let member = Bytes::from_static(b"m\x00\xff");
+        for frame in [
+            array(vec![bulk(&member), bulk("1.5")]),
+            array(vec![array(vec![bulk(&member), Frame::Double(1.5)])]),
+        ] {
+            assert_eq!(
+                cmd.parse_response(frame).unwrap(),
+                vec![(member.clone(), 1.5)]
+            );
+        }
+        assert!(cmd.parse_response(array(vec![])).unwrap().is_empty());
     }
 
     #[test]

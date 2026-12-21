@@ -68,6 +68,7 @@ struct Observed {
     zmscore: Vec<Option<f64>>,
     zincrby_top: f64,
     zadd_incr_bottom: Option<f64>,
+    zrange: Vec<(Bytes, f64)>,
     zrevrange: Vec<(Bytes, f64)>,
     zunion: Vec<(Bytes, f64)>,
     zpopmin_no_count: Vec<(Bytes, f64)>,
@@ -116,6 +117,7 @@ async fn observe(protocol: ProtocolVersion, prefix: &str) -> Observed {
         .unwrap();
     let zincrby_top = c.execute(ZIncrBy::new(&zi, 1.0, "top")).await.unwrap();
     let zadd_incr_bottom = c.execute(ZAddIncr::new(&zi, 1.0, "bottom")).await.unwrap();
+    let zrange = c.execute(ZRangeWithScores::new(&zi, 0, -1)).await.unwrap();
     let zrevrange = c
         .execute(ZRevRangeWithScores::new(&zi, 0, -1))
         .await
@@ -232,6 +234,7 @@ async fn observe(protocol: ProtocolVersion, prefix: &str) -> Observed {
         zmscore,
         zincrby_top,
         zadd_incr_bottom,
+        zrange,
         zrevrange,
         zunion,
         zpopmin_no_count,
@@ -267,6 +270,10 @@ async fn typed_responses_match_across_protocols() {
     assert_eq!(resp3.zmscore, vec![Some(inf), None, Some(neg)]);
     assert_eq!(resp3.zincrby_top, inf);
     assert_eq!(resp3.zadd_incr_bottom, Some(neg));
+    assert_eq!(
+        resp3.zrange,
+        vec![(m("bottom"), neg), (m("mid"), 0.0), (m("top"), inf)]
+    );
     assert_eq!(
         resp3.zrevrange,
         vec![(m("top"), inf), (m("mid"), 0.0), (m("bottom"), neg)]

@@ -83,11 +83,15 @@ use crate::transaction::TransactionExecutor;
 /// `MultiplexedClient` is `Clone + Send + Sync`. All clones share the same
 /// background worker task and a single TCP connection. Concurrent callers from
 /// any number of tasks are safe; their commands are automatically batched into
-/// pipelines. Direct [`Transaction`](crate::Transaction) values are supported;
+/// pipelines. If `EXEC` fails, the client reports the first preceding error
+/// from the batch when available. Errors inside a committed transaction stay
+/// in the individual command results.
+///
+/// Direct [`Transaction`](crate::Transaction) values are supported;
 /// for workflows requiring exclusive connection access across separate calls,
-/// use [`RedisConnection`] directly. A [`ConnectionPool`](crate::pool::ConnectionPool)
-/// dispatches each command independently and cannot preserve connection-local
-/// state across calls.
+/// use [`RedisConnection`] directly or reserve a standalone slot with
+/// [`ConnectionPool::checkout`](crate::ConnectionPool::checkout). Calling
+/// `pool.execute` separately for each command can switch connections.
 ///
 /// # Blocking commands
 ///
@@ -143,7 +147,7 @@ use crate::transaction::TransactionExecutor;
 /// rejected before WATCH because their read/build window spans separate queue
 /// submissions. A direct [`Transaction`](crate::Transaction) may include WATCH
 /// when its body is already known; read/compute/build retries require a
-/// dedicated [`RedisConnection`].
+/// dedicated [`RedisConnection`] or a [`crate::PooledConnection`].
 ///
 /// Do **not** drive a transaction with the raw `Multi`/`Exec` command builders
 /// over [`execute`](Self::execute): each `execute` is an independent
@@ -966,6 +970,36 @@ impl PipelineExecutor for CachedMultiplexedClient {
     }
 }
 
+// Both multiplexed clients read every reply before interpreting EXEC. A
+// queue-time error explains an aborted EXEC, whereas an error inside the
+// committed array belongs to just that command.
+fn transaction_result(mut replies: Vec<Frame>) -> Result<Option<Vec<Frame>>, RedisError> {
+    match replies.pop() {
+        Some(Frame::Array(Some(results))) => Ok(Some(results)),
+        Some(Frame::Array(None) | Frame::Null) => Ok(None),
+        Some(Frame::Error(exec)) => {
+            let cause = replies
+                .into_iter()
+                .find_map(|reply| match reply {
+                    Frame::Error(error) => Some(error),
+                    _ => None,
+                })
+                .unwrap_or(exec);
+            Err(RedisError::Redis(
+                String::from_utf8_lossy(&cause).into_owned(),
+            ))
+        }
+        Some(other) => Err(RedisError::UnexpectedResponse {
+            expected: "array or null",
+            actual: format!("{other:?}"),
+        }),
+        None => Err(RedisError::UnexpectedResponse {
+            expected: "EXEC response",
+            actual: "empty pipeline response".to_string(),
+        }),
+    }
+}
+
 /// Atomic MULTI/EXEC for the standard multiplexed client.
 ///
 /// The WATCH/MULTI/commands/EXEC frames are sent as one contiguous batch via
@@ -993,24 +1027,7 @@ impl TransactionExecutor for MultiplexedClient<AutoPipelineService> {
         // Clone the handle so the future owns its executor; the clone shares
         // the same worker, and call_pipeline keeps the batch atomic.
         let mut svc = self.inner.clone().into_inner();
-        async move {
-            let mut responses = svc.call_pipeline(frames).await?;
-            // The last response is EXEC's: an array of per-command results when
-            // committed, or null when a WATCHed key changed (aborted).
-            let exec = responses.pop().ok_or(RedisError::UnexpectedResponse {
-                expected: "EXEC response",
-                actual: "empty pipeline response".to_string(),
-            })?;
-            match exec {
-                Frame::Array(Some(results)) => Ok(Some(results)),
-                Frame::Array(None) | Frame::Null => Ok(None),
-                Frame::Error(e) => Err(RedisError::Redis(String::from_utf8_lossy(&e).into_owned())),
-                other => Err(RedisError::UnexpectedResponse {
-                    expected: "array or null",
-                    actual: format!("{other:?}"),
-                }),
-            }
-        }
+        async move { transaction_result(svc.call_pipeline(frames).await?) }
     }
 }
 
@@ -1033,22 +1050,7 @@ impl TransactionExecutor for CachedMultiplexedClient {
         frames.push(array(vec![bulk("EXEC")]));
 
         let mut svc = self.inner.inner.clone().into_inner();
-        async move {
-            let mut responses = svc.call_pipeline(frames).await?;
-            let exec = responses.pop().ok_or(RedisError::UnexpectedResponse {
-                expected: "EXEC response",
-                actual: "empty pipeline response".to_string(),
-            })?;
-            match exec {
-                Frame::Array(Some(results)) => Ok(Some(results)),
-                Frame::Array(None) | Frame::Null => Ok(None),
-                Frame::Error(e) => Err(RedisError::Redis(String::from_utf8_lossy(&e).into_owned())),
-                other => Err(RedisError::UnexpectedResponse {
-                    expected: "array or null",
-                    actual: format!("{other:?}"),
-                }),
-            }
-        }
+        async move { transaction_result(svc.call_pipeline(frames).await?) }
     }
 }
 
@@ -1104,6 +1106,92 @@ mod tests {
         fn call(&mut self, _req: Frame) -> Self::Future {
             self.calls.fetch_add(1, Ordering::Relaxed);
             std::future::ready(Ok(Frame::Null))
+        }
+    }
+
+    #[test]
+    fn transaction_result_preserves_the_first_error_and_exec_semantics() {
+        let aborted = Frame::Error("EXECABORT discarded".into());
+        let first = Frame::Error("ERR first".into());
+        let second = Frame::Error("ERR second".into());
+        assert!(matches!(
+            transaction_result(vec![first, second.clone(), aborted.clone()]),
+            Err(RedisError::Redis(e)) if e == "ERR first"
+        ));
+        assert!(matches!(
+            transaction_result(vec![Frame::SimpleString("OK".into()), aborted]),
+            Err(RedisError::Redis(e)) if e == "EXECABORT discarded"
+        ));
+        assert_eq!(
+            transaction_result(vec![array(vec![second.clone()])]).unwrap(),
+            Some(vec![second])
+        );
+        for null in [Frame::Array(None), Frame::Null] {
+            assert_eq!(transaction_result(vec![null]).unwrap(), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transaction_queue_errors_match_dedicated_connections() {
+        use crate::cache_layer::CacheConfig;
+        use futures::{SinkExt, StreamExt};
+        use tokio_util::codec::Framed;
+
+        const ERROR: &str = "ERR wrong number of arguments for 'get' command";
+        let invalid = array(vec![bulk("GET")]);
+        for kind in ["dedicated", "multiplexed", "cached"] {
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let mut conn =
+                RedisConnection::from_stream(redis_tower_core::RedisStream::Unix(client));
+            let mut peer = Framed::new(server, redis_tower_core::RespCodec::new());
+            let script = async {
+                let finish = if kind == "dedicated" {
+                    ("DISCARD", Frame::SimpleString("OK".into()))
+                } else {
+                    (
+                        "EXEC",
+                        Frame::Error("EXECABORT Transaction discarded".into()),
+                    )
+                };
+                for (name, reply) in [
+                    ("MULTI", Frame::SimpleString("OK".into())),
+                    ("GET", Frame::Error(ERROR.into())),
+                    finish,
+                ] {
+                    assert_eq!(peer.next().await.unwrap().unwrap(), array(vec![bulk(name)]));
+                    peer.send(reply).await.unwrap();
+                }
+            };
+            let request = async {
+                let frames = vec![invalid.clone()];
+                match kind {
+                    "dedicated" => conn.execute_transaction(vec![], frames).await,
+                    "multiplexed" => {
+                        MultiplexedClient::from_connection(conn)
+                            .execute_transaction(vec![], frames)
+                            .await
+                    }
+                    _ => {
+                        let worker = AutoPipelineService::new(conn, AutoPipelineConfig::default());
+                        let cache = CacheService::new(worker, CacheConfig::default());
+                        CachedMultiplexedClient {
+                            inner: MultiplexedClient::from_layered(cache),
+                        }
+                        .execute_transaction(vec![], frames)
+                        .await
+                    }
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(request, script)
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(result, Err(RedisError::Redis(ref e)) if e == ERROR),
+                "{kind}: {result:?}"
+            );
         }
     }
 

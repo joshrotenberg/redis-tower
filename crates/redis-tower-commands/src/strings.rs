@@ -69,23 +69,55 @@ impl Command for Get {
     }
 }
 
-/// SET key value \[EX seconds\] \[PX milliseconds\] \[NX|XX\] \[GET\]
+/// SET key value `[expiration] [condition] [GET]`
 ///
-/// Sets `key` to hold `value`.
+/// Sets `key` to hold `value`. The last expiration and the last condition win
+/// independently. Value and digest comparisons require Redis 8.4+.
 ///
-/// The compatibility response is `Option<Bytes>`: `GET` returns the previous
-/// value, while both `OK` and a null conditional reply become `None`. Code that
-/// must distinguish an applied write from an unmet `NX` or `XX` condition
-/// should finish the builder with [`Set::with_outcome`].
+/// The compatibility response is `Option<Bytes>`. `GET` returns the previous
+/// value, while both `OK` and a null conditional reply become `None`. Use
+/// [`Set::with_outcome`] to tell whether the write was applied.
+///
+/// ```
+/// use redis_tower_commands::Set;
+///
+/// let replace = Set::new("lease", "new").keep_ttl().if_eq("old").with_outcome();
+/// let expire = Set::new("key", "value").exat(1_800_000_000);
+/// let digest = Set::new("key", "new").if_digest_ne("2d06800538d394c2")?;
+/// # Ok::<(), redis_tower_commands::InvalidDigest>(())
+/// ```
 #[derive(Clone)]
 pub struct Set {
     key: CommandArg,
     value: CommandArg,
-    ex: Option<u64>,
-    px: Option<u64>,
-    condition: Option<SetCondition>,
+    expiry: Option<SetExpiry>,
+    condition: Option<SetPredicate>,
     get: bool,
 }
+
+#[derive(Clone)]
+enum SetExpiry {
+    Time(&'static str, u64),
+    KeepTtl,
+}
+
+#[derive(Clone)]
+enum SetPredicate {
+    Existence(SetCondition),
+    Compare(Comparison),
+}
+
+/// A SET digest comparison requires exactly 16 hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidDigest;
+
+impl std::fmt::Display for InvalidDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("expected a Redis DIGEST of 16 hexadecimal digits")
+    }
+}
+
+impl std::error::Error for InvalidDigest {}
 
 /// Condition for SET (NX or XX).
 #[derive(Clone)]
@@ -101,7 +133,7 @@ pub enum SetCondition {
 pub enum SetStatus {
     /// Redis stored the requested value.
     Applied,
-    /// Redis left the value unchanged: an `NX` or `XX` condition failed, or,
+    /// Redis left the value unchanged because a condition failed or,
     /// for `JSON.SET`, the parent of the target path does not exist.
     NotApplied,
 }
@@ -152,8 +184,7 @@ impl Set {
         Self {
             key: key.into(),
             value: value.into(),
-            ex: None,
-            px: None,
+            expiry: None,
             condition: None,
             get: false,
         }
@@ -161,28 +192,85 @@ impl Set {
 
     /// Set expiration in seconds.
     pub fn ex(mut self, seconds: u64) -> Self {
-        self.ex = Some(seconds);
-        self.px = None;
+        self.expiry = Some(SetExpiry::Time("EX", seconds));
         self
     }
 
     /// Set expiration in milliseconds.
     pub fn px(mut self, milliseconds: u64) -> Self {
-        self.px = Some(milliseconds);
-        self.ex = None;
+        self.expiry = Some(SetExpiry::Time("PX", milliseconds));
+        self
+    }
+
+    /// Expire at a Unix timestamp in seconds (Redis 6.2+).
+    pub fn exat(mut self, timestamp: u64) -> Self {
+        self.expiry = Some(SetExpiry::Time("EXAT", timestamp));
+        self
+    }
+
+    /// Expire at a Unix timestamp in milliseconds (Redis 6.2+).
+    pub fn pxat(mut self, timestamp: u64) -> Self {
+        self.expiry = Some(SetExpiry::Time("PXAT", timestamp));
+        self
+    }
+
+    /// Preserve the key's existing expiration (Redis 6.0+).
+    pub fn keep_ttl(mut self) -> Self {
+        self.expiry = Some(SetExpiry::KeepTtl);
         self
     }
 
     /// Only set if the key does not exist.
     pub fn nx(mut self) -> Self {
-        self.condition = Some(SetCondition::Nx);
+        self.condition = Some(SetPredicate::Existence(SetCondition::Nx));
         self
     }
 
     /// Only set if the key already exists.
     pub fn xx(mut self) -> Self {
-        self.condition = Some(SetCondition::Xx);
+        self.condition = Some(SetPredicate::Existence(SetCondition::Xx));
         self
+    }
+
+    /// Set only if the current string equals `value` (Redis 8.4+).
+    pub fn if_eq(mut self, value: impl Into<CommandArg>) -> Self {
+        self.condition = Some(SetPredicate::Compare(Comparison::Eq(value.into())));
+        self
+    }
+
+    /// Set if the key is missing or its string differs from `value` (Redis 8.4+).
+    pub fn if_ne(mut self, value: impl Into<CommandArg>) -> Self {
+        self.condition = Some(SetPredicate::Compare(Comparison::Ne(value.into())));
+        self
+    }
+
+    /// Set only if the current [`Digest`] matches (Redis 8.4+).
+    /// Returns an error unless the digest contains exactly 16 hex digits.
+    pub fn if_digest_eq(mut self, digest: impl Into<CommandArg>) -> Result<Self, InvalidDigest> {
+        self.condition = Some(SetPredicate::Compare(Comparison::DigestEq(
+            Self::checked_digest(digest.into())?,
+        )));
+        Ok(self)
+    }
+
+    /// Set if the key is missing or its [`Digest`] differs (Redis 8.4+).
+    /// Returns an error unless the digest contains exactly 16 hex digits.
+    pub fn if_digest_ne(mut self, digest: impl Into<CommandArg>) -> Result<Self, InvalidDigest> {
+        self.condition = Some(SetPredicate::Compare(Comparison::DigestNe(
+            Self::checked_digest(digest.into())?,
+        )));
+        Ok(self)
+    }
+
+    fn checked_digest(digest: CommandArg) -> Result<CommandArg, InvalidDigest> {
+        // Redis 8.4.0 can emit the GET reply before the digest length error.
+        // Reject invalid input here to keep the reply stream aligned.
+        let bytes = digest.as_bytes();
+        if bytes.len() == 16 && bytes.iter().all(u8::is_ascii_hexdigit) {
+            Ok(digest)
+        } else {
+            Err(InvalidDigest)
+        }
     }
 
     /// Return the old value stored at `key`.
@@ -240,13 +328,22 @@ impl Set {
             }
         };
 
-        let status = match (&self.condition, &previous) {
-            (None, _) => SetStatus::Applied,
-            (Some(SetCondition::Nx), SetPreviousValue::Missing) => SetStatus::Applied,
-            (Some(SetCondition::Nx), SetPreviousValue::Value(_)) => SetStatus::NotApplied,
-            (Some(SetCondition::Xx), SetPreviousValue::Missing) => SetStatus::NotApplied,
-            (Some(SetCondition::Xx), SetPreviousValue::Value(_)) => SetStatus::Applied,
-            (_, SetPreviousValue::NotRequested) => unreachable!("SET GET always reports a value"),
+        // SET GET always returns the old value, even if the write failed.
+        let value = match &previous {
+            SetPreviousValue::Value(bytes) => Some(bytes.as_ref()),
+            SetPreviousValue::Missing => None,
+            SetPreviousValue::NotRequested => unreachable!("SET GET always reports a value"),
+        };
+        let applied = match &self.condition {
+            None => true,
+            Some(SetPredicate::Existence(SetCondition::Nx)) => value.is_none(),
+            Some(SetPredicate::Existence(SetCondition::Xx)) => value.is_some(),
+            Some(SetPredicate::Compare(condition)) => condition.matches(value),
+        };
+        let status = if applied {
+            SetStatus::Applied
+        } else {
+            SetStatus::NotApplied
         };
 
         Ok(SetOutcome { status, previous })
@@ -263,17 +360,18 @@ impl Command for Set {
             bulk(self.value.as_bytes()),
         ];
 
-        if let Some(ex) = self.ex {
-            args.push(bulk("EX"));
-            args.push(bulk(ex.to_string()));
-        }
-        if let Some(px) = self.px {
-            args.push(bulk("PX"));
-            args.push(bulk(px.to_string()));
+        match self.expiry {
+            Some(SetExpiry::Time(unit, timestamp)) => {
+                args.push(bulk(unit));
+                args.push(bulk(timestamp.to_string()));
+            }
+            Some(SetExpiry::KeepTtl) => args.push(bulk("KEEPTTL")),
+            None => {}
         }
         match &self.condition {
-            Some(SetCondition::Nx) => args.push(bulk("NX")),
-            Some(SetCondition::Xx) => args.push(bulk("XX")),
+            Some(SetPredicate::Existence(SetCondition::Nx)) => args.push(bulk("NX")),
+            Some(SetPredicate::Existence(SetCondition::Xx)) => args.push(bulk("XX")),
+            Some(SetPredicate::Compare(condition)) => condition.append_to(&mut args),
             None => {}
         }
         if self.get {
@@ -1169,11 +1267,41 @@ impl Command for GetDel {
 }
 
 #[derive(Clone)]
-enum DelExCondition {
+enum Comparison {
     Eq(CommandArg),
     Ne(CommandArg),
     DigestEq(CommandArg),
     DigestNe(CommandArg),
+}
+
+impl Comparison {
+    fn append_to(&self, args: &mut Vec<Frame>) {
+        let (option, arg) = match self {
+            Self::Eq(value) => ("IFEQ", value),
+            Self::Ne(value) => ("IFNE", value),
+            Self::DigestEq(digest) => ("IFDEQ", digest),
+            Self::DigestNe(digest) => ("IFDNE", digest),
+        };
+        args.push(bulk(option));
+        args.push(bulk(arg.as_bytes()));
+    }
+
+    fn matches(&self, previous: Option<&[u8]>) -> bool {
+        let digest_matches = |digest: &CommandArg| {
+            previous.is_some_and(|value| {
+                let hash = xxhash_rust::xxh3::xxh3_64(value);
+                format!("{hash:016x}")
+                    .as_bytes()
+                    .eq_ignore_ascii_case(digest.as_bytes())
+            })
+        };
+        match self {
+            Self::Eq(value) => previous == Some(value.as_bytes()),
+            Self::Ne(value) => previous != Some(value.as_bytes()),
+            Self::DigestEq(digest) => digest_matches(digest),
+            Self::DigestNe(digest) => !digest_matches(digest),
+        }
+    }
 }
 
 /// DELEX key \[IFEQ value | IFNE value | IFDEQ digest | IFDNE digest\]
@@ -1184,7 +1312,7 @@ enum DelExCondition {
 #[derive(Clone)]
 pub struct DelEx {
     key: CommandArg,
-    condition: Option<DelExCondition>,
+    condition: Option<Comparison>,
 }
 
 impl DelEx {
@@ -1198,25 +1326,25 @@ impl DelEx {
 
     /// Delete only when the current string value equals `value`.
     pub fn if_eq(mut self, value: impl Into<CommandArg>) -> Self {
-        self.condition = Some(DelExCondition::Eq(value.into()));
+        self.condition = Some(Comparison::Eq(value.into()));
         self
     }
 
     /// Delete only when the current string value does not equal `value`.
     pub fn if_ne(mut self, value: impl Into<CommandArg>) -> Self {
-        self.condition = Some(DelExCondition::Ne(value.into()));
+        self.condition = Some(Comparison::Ne(value.into()));
         self
     }
 
     /// Delete only when the current string digest equals `digest`.
     pub fn if_digest_eq(mut self, digest: impl Into<CommandArg>) -> Self {
-        self.condition = Some(DelExCondition::DigestEq(digest.into()));
+        self.condition = Some(Comparison::DigestEq(digest.into()));
         self
     }
 
     /// Delete only when the current string digest does not equal `digest`.
     pub fn if_digest_ne(mut self, digest: impl Into<CommandArg>) -> Self {
-        self.condition = Some(DelExCondition::DigestNe(digest.into()));
+        self.condition = Some(Comparison::DigestNe(digest.into()));
         self
     }
 }
@@ -1226,24 +1354,8 @@ impl Command for DelEx {
 
     fn to_frame(&self) -> Frame {
         let mut args = vec![bulk("DELEX"), bulk(self.key.as_bytes())];
-        match &self.condition {
-            Some(DelExCondition::Eq(value)) => {
-                args.push(bulk("IFEQ"));
-                args.push(bulk(value.as_bytes()));
-            }
-            Some(DelExCondition::Ne(value)) => {
-                args.push(bulk("IFNE"));
-                args.push(bulk(value.as_bytes()));
-            }
-            Some(DelExCondition::DigestEq(digest)) => {
-                args.push(bulk("IFDEQ"));
-                args.push(bulk(digest.as_bytes()));
-            }
-            Some(DelExCondition::DigestNe(digest)) => {
-                args.push(bulk("IFDNE"));
-                args.push(bulk(digest.as_bytes()));
-            }
-            None => {}
+        if let Some(condition) = &self.condition {
+            condition.append_to(&mut args);
         }
         array(args)
     }
@@ -2101,6 +2213,110 @@ mod tests {
                 bulk("GET"),
             ])
         );
+    }
+
+    #[test]
+    fn set_last_expiry_and_predicate_win_independently() {
+        let set = || Set::new("k", "v");
+        let digest = "2D06800538D394C2";
+        let binary = Bytes::from_static(b"\xff\0");
+        for (cmd, options) in [
+            (
+                set().ex(1).nx().exat(2).if_eq(binary.clone()),
+                vec![bulk("EXAT"), bulk("2"), bulk("IFEQ"), bulk(binary.clone())],
+            ),
+            (
+                set().xx().keep_ttl().pxat(3).if_ne(binary.clone()),
+                vec![bulk("PXAT"), bulk("3"), bulk("IFNE"), bulk(binary)],
+            ),
+            (
+                set()
+                    .px(1)
+                    .if_ne("v")
+                    .keep_ttl()
+                    .if_digest_eq(digest)
+                    .unwrap(),
+                vec![bulk("KEEPTTL"), bulk("IFDEQ"), bulk(digest)],
+            ),
+            (
+                set()
+                    .if_digest_eq(digest)
+                    .unwrap()
+                    .if_digest_ne(digest)
+                    .unwrap()
+                    .get(),
+                vec![bulk("IFDNE"), bulk(digest), bulk("GET")],
+            ),
+            (
+                set().if_eq("x").pxat(5).xx().ex(6),
+                vec![bulk("EX"), bulk("6"), bulk("XX")],
+            ),
+            (
+                set().if_digest_ne(digest).unwrap().keep_ttl().nx().px(7),
+                vec![bulk("PX"), bulk("7"), bulk("NX")],
+            ),
+        ] {
+            let mut args = vec![bulk("SET"), bulk("k"), bulk("v")];
+            args.extend(options);
+            let expected = array(args);
+            assert_eq!(cmd.to_frame(), expected);
+            assert_eq!(cmd.with_outcome().to_frame(), expected);
+        }
+    }
+
+    #[test]
+    fn set_comparison_outcomes_distinguish_empty_binary_and_missing() {
+        let set = || Set::new("k", "new");
+        let binary = Bytes::from_static(b"\0\xff");
+        // Redis DIGEST of an empty string, with mixed case for the comparison.
+        let digest = "2D06800538d394c2";
+        for (cmd, empty, other, missing) in [
+            (set().if_eq(binary.clone()), false, true, false),
+            (set().if_ne(binary.clone()), true, false, true),
+            (set().if_digest_eq(digest).unwrap(), true, false, false),
+            (set().if_digest_ne(digest).unwrap(), false, true, true),
+        ] {
+            for null in [Frame::Null, Frame::BulkString(None)] {
+                let outcome = cmd
+                    .clone()
+                    .with_outcome()
+                    .parse_response(null.clone())
+                    .unwrap();
+                assert_eq!(outcome.status, SetStatus::NotApplied);
+                assert_eq!(outcome.previous, SetPreviousValue::NotRequested);
+                let outcome = cmd
+                    .clone()
+                    .get()
+                    .with_outcome()
+                    .parse_response(null)
+                    .unwrap();
+                assert_eq!(outcome.is_applied(), missing);
+                assert_eq!(outcome.previous, SetPreviousValue::Missing);
+            }
+            for (old, applied) in [(Bytes::new(), empty), (binary.clone(), other)] {
+                let frame = Frame::BulkString(Some(old.clone()));
+                assert_eq!(
+                    cmd.clone().get().parse_response(frame.clone()).unwrap(),
+                    Some(old.clone())
+                );
+                let outcome = cmd
+                    .clone()
+                    .get()
+                    .with_outcome()
+                    .parse_response(frame)
+                    .unwrap();
+                assert_eq!(outcome.is_applied(), applied);
+                assert_eq!(outcome.previous, SetPreviousValue::Value(old));
+            }
+        }
+    }
+
+    #[test]
+    fn set_rejects_invalid_digest_before_encoding() {
+        for invalid in ["", "0123", "2d06800538d394c2a", "2d06800538d394cz"] {
+            assert!(Set::new("k", "v").get().if_digest_eq(invalid).is_err());
+            assert!(Set::new("k", "v").if_digest_ne(invalid).is_err());
+        }
     }
 
     #[test]
