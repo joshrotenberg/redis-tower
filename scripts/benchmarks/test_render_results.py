@@ -637,6 +637,29 @@ class ResultTests(unittest.TestCase):
             self.assertTrue(publication["publication_complete"])
             self.assertFalse((publication_output / "summary.incomplete.json").exists())
 
+            for summary, output in ((incomplete, matrix_output), (publication, publication_output)):
+                with self.subTest(mode=summary["mode"]):
+                    self.assertEqual(summary["schema_version"], 3)
+                    self.assertEqual(
+                        summary["matrix_latency"],
+                        {
+                            "measurement_model": "closed_loop_saturation",
+                            "accounting": "successful_completions_only",
+                            "percentile_aggregation": "mean_of_per_run_percentiles",
+                            "max_aggregation": "maximum_of_run_maxima",
+                            "coordinated_omission_corrected": False,
+                            "runs_per_cell": 3,
+                            "sample_count_field": "total_batches",
+                        },
+                    )
+                    chart = (output / "p99-vs-concurrency.svg").read_text(encoding="utf-8")
+                    self.assertIn("Mean of per-run p99", chart)
+                    self.assertIn("Closed-loop", chart)
+                    self.assertIn("successful GETs only", chart)
+                    self.assertIn("No correction for coordinated omission", chart)
+                    throughput = (output / "throughput-vs-concurrency.svg").read_text(encoding="utf-8")
+                    self.assertNotIn("per-run p99", throughput)
+
     def test_svg_render_is_deterministic_and_escapes_labels(self) -> None:
         standalone = [
             record("a&b", "Get", 1024, concurrency)
@@ -655,11 +678,13 @@ class ResultTests(unittest.TestCase):
                     cluster,
                     metric="p99_us",
                     title="p99 <test>",
+                    subtitle="GETs & successes",
                     output=output,
                 )
             self.assertEqual(first.read_bytes(), second.read_bytes())
             text = first.read_text(encoding="utf-8")
             self.assertIn("p99 &lt;test&gt;", text)
+            self.assertIn("GETs &amp; successes", text)
             self.assertIn("a&amp;b", text)
 
     def test_four_hour_soak_requires_full_accounting(self) -> None:
@@ -1284,6 +1309,28 @@ class ManifestTests(unittest.TestCase):
                 artifact_manifest.ManifestError, "unexpected directories"
             ):
                 artifact_manifest.finalize(context["result_dir"])
+
+    def test_finalize_requires_matrix_latency_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result_dir = prepare_artifact_set(Path(temporary))["result_dir"]
+            path = result_dir / "rendered" / "summary.incomplete.json"
+            summary = json.loads(path.read_text(encoding="utf-8"))
+            summary.pop("matrix_latency", None)
+            path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(artifact_manifest.ManifestError, "matrix latency"):
+                artifact_manifest.finalize(result_dir)
+
+    def test_legacy_summary_is_only_accepted_for_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result_dir = prepare_artifact_set(Path(temporary))["result_dir"]
+            artifact_manifest.regenerate_rendered(
+                result_dir, "matrix-only", result_dir / "rendered", summary_schema=2
+            )
+            with self.assertRaisesRegex(artifact_manifest.ManifestError, "summary schema"):
+                artifact_manifest.finalize(result_dir)
+            artifact_manifest._verify_rendered_reproduction(
+                result_dir, "matrix-only", allow_legacy=True
+            )
 
     def test_finalize_rejects_symlink_and_rendered_corruption(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

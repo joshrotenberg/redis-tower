@@ -841,10 +841,22 @@ def _render_args(result_dir: Path, mode: str, output_dir: Path) -> list[str]:
     return args
 
 
-def regenerate_rendered(result_dir: Path, mode: str, output_dir: Path) -> None:
+def regenerate_rendered(
+    result_dir: Path,
+    mode: str,
+    output_dir: Path,
+    *,
+    summary_schema: int = render_results.SUMMARY_SCHEMA,
+) -> None:
     renderer = Path(__file__).with_name("render_results.py")
     completed = subprocess.run(
-        [sys.executable, str(renderer), *_render_args(result_dir, mode, output_dir)],
+        [
+            sys.executable,
+            str(renderer),
+            "--summary-schema",
+            str(summary_schema),
+            *_render_args(result_dir, mode, output_dir),
+        ],
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -855,10 +867,13 @@ def regenerate_rendered(result_dir: Path, mode: str, output_dir: Path) -> None:
         raise ManifestError(f"raw artifacts do not regenerate valid rendered output: {detail}")
 
 
-def _verify_rendered_reproduction(result_dir: Path, mode: str) -> None:
+def _verify_rendered_reproduction(
+    result_dir: Path, mode: str, *, allow_legacy: bool = False
+) -> None:
+    schema = _validate_summary(result_dir, mode, allow_legacy=allow_legacy)
     with tempfile.TemporaryDirectory(prefix="redis-tower-render-") as temporary:
         regenerated = Path(temporary)
-        regenerate_rendered(result_dir, mode, regenerated)
+        regenerate_rendered(result_dir, mode, regenerated, summary_schema=schema)
         expected_names = {
             "throughput-vs-concurrency.svg",
             "p99-vs-concurrency.svg",
@@ -874,7 +889,7 @@ def _verify_rendered_reproduction(result_dir: Path, mode: str) -> None:
                 raise ManifestError(f"rendered artifact {name!r} does not match raw evidence")
 
 
-def _validate_summary(result_dir: Path, mode: str) -> None:
+def _validate_summary(result_dir: Path, mode: str, *, allow_legacy: bool) -> int:
     summary_name = "summary.json" if mode == "publication" else "summary.incomplete.json"
     summary = _read_json(result_dir / "rendered" / summary_name)
     expected_publication = mode == "publication"
@@ -891,6 +906,17 @@ def _validate_summary(result_dir: Path, mode: str) -> None:
         summary.get("incomplete_reason") != "four_hour_soak_not_run" or "soak" in summary
     ):
         raise ManifestError("matrix-only summary is not unmistakably incomplete")
+    schema = summary.get("schema_version")
+    if type(schema) is not int or not (
+        schema == render_results.SUMMARY_SCHEMA or (allow_legacy and schema == 2)
+    ):
+        raise ManifestError("unsupported rendered summary schema")
+    if (
+        schema == render_results.SUMMARY_SCHEMA
+        and summary.get("matrix_latency") != render_results.MATRIX_LATENCY
+    ):
+        raise ManifestError("rendered summary has missing or invalid matrix latency labels")
+    return schema
 
 
 def _validate_fingerprint_artifact(result_dir: Path, state: dict[str, Any]) -> None:
@@ -973,7 +999,6 @@ def finalize(result_dir: Path) -> None:
             mode,
             state["execution_fingerprint_sha256"],
         )
-    _validate_summary(result_dir, mode)
     _verify_rendered_reproduction(result_dir, mode)
     artifacts = _artifact_hashes(result_dir, mode)
     manifest = {
@@ -1040,8 +1065,7 @@ def verify(
             mode,
             state["execution_fingerprint_sha256"],
         )
-    _validate_summary(result_dir, mode)
-    _verify_rendered_reproduction(result_dir, mode)
+    _verify_rendered_reproduction(result_dir, mode, allow_legacy=True)
     artifacts = _artifact_hashes(result_dir, mode)
     if manifest.get("artifacts") != artifacts:
         raise ManifestError("artifact hashes do not match the manifest")
