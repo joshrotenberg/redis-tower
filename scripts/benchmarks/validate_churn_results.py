@@ -91,6 +91,11 @@ def validate_policy(row, protocol, profile):
     require(mean <= maximum and (total or maximum == 0), "inconsistent refresh durations")
 
 
+def covers_ms(elapsed, minimum):
+    # Adding separately rounded millisecond values can shift the last few bits.
+    return elapsed >= minimum or math.isclose(elapsed, minimum, rel_tol=1e-15)
+
+
 def validate_accounting(row):
     for phase in ("warmup", "stable", "churn", "recovery"):
         failures = row[phase + "_failures"]
@@ -106,9 +111,9 @@ def validate_accounting(row):
     require(row["recovery_successes"] > 0, "no useful recovery work")
     dropped = row["churn_errors"] + row["recovery_errors"]
     expect(row, dropped_ops=dropped)
-    total = dropped + row["churn_successes"] + row["recovery_successes"]
-    same_measurement(row, "churn_error_rate_pct", dropped / total * 100)
-    metric(row, "time_to_first_success_ms_mean")
+    successes = row["churn_successes"] + row["recovery_successes"]
+    same_measurement(row, "churn_error_rate_pct", dropped / (dropped + successes) * 100)
+    first_success = metric(row, "time_to_first_success_ms_mean")
 
     # The conservative churn window starts before the confirmed fault.
     # Errors before confirmation affect dropped_ops but not runs_with_errors.
@@ -117,8 +122,14 @@ def validate_accounting(row):
             "inconsistent post-trigger error count")
     expect(row, recovered_after_error_runs=error_runs)
     if error_runs:
-        metric(row, "recovery_after_error_ms_mean")
-        metric(row, "error_window_ms_mean")
+        recovery = metric(row, "recovery_after_error_ms_mean")
+        span = metric(row, "error_window_ms_mean")
+        require(dropped >= 2 or span == 0, "one error cannot span multiple timestamps")
+        # With just one success, the first success and the first one after the
+        # last error must coincide. The first error can be as early as the trigger.
+        if successes == 1:
+            require(covers_ms(first_success, span + recovery),
+                    "first success is too early for the reported error window and recovery")
     else:
         expect(row, recovery_after_error_ms_mean=None, error_window_ms_mean=None)
 
@@ -146,6 +157,11 @@ def event(row, scenario, slot, base_port):
     convergence = metric(row, "topology_convergence_ms_mean")
     require(0 < convergence <= duration and metric(row, "event_duration_ms_stddev") == 0,
             "invalid event or convergence duration")
+    if not row["churn_successes"]:
+        # The trigger precedes convergence. Recovery starts after the event ends.
+        # Add to the earlier timestamp to avoid subtracting nearly equal durations.
+        require(covers_ms(convergence + row["time_to_first_success_ms_mean"], duration),
+                "first success predates the recovery phase")
     changes = row["topology_changes"]
     require(isinstance(changes, list) and len(changes) == 1, "expected one topology change")
     detail = "migrated 1 keys" if scenario == "reshard" else r"killed fixture node ([0-5])"
