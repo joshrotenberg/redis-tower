@@ -48,6 +48,13 @@ cargo run -p standalone-bench --release -- \
 
 ## Reading the report
 
+Throughput counts successful completions from the warmup deadline onward.
+The timer starts at that same deadline, even if worker setup is still in
+progress. With zero warmup, setup time is included. The runner signals stop
+at the scheduled end and includes in-flight completions and drain time in
+the result. Older runs could count work before the timer started, inflating
+the reported rate.
+
 Every successful GET must return the exact fixture bytes (`x` repeated to the
 configured size). Missing, wrong-sized, and same-sized corrupt values count as
 errors and contribute neither successful commands nor success latency samples.
