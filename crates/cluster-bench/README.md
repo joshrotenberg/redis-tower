@@ -152,6 +152,50 @@ For redis-tower it also reports ASK/MOVED counters and topology-refresh
 outcomes through the client's metrics hooks. redis-rs does not expose those
 hooks, so its redirect and refresh fields are `null`, not a misleading zero.
 
+### Offline review of one retained event
+
+Use `scripts/benchmarks/validate_churn_results.py` on the JSON stdout of a
+single run (`BENCH_CHURN_RUNS=1`). Keep one file per event. Multi-run
+aggregates omit the per-run windows needed to identify a stalled client.
+Supply the settings from the experiment plan. The validator never connects
+to Redis. This example reads a synthetic test fixture.
+
+```sh
+python3 scripts/benchmarks/validate_churn_results.py \
+  --scenario reshard --workload get --slot 42 --concurrency 8 \
+  --protocol resp3 --profile socket-deadlines-v1 \
+  scripts/benchmarks/fixtures/churn_single.json
+```
+
+Both clients share one six-node loopback fixture and a seeded key on the
+selected slot. Use `--base-port` for a fixture starting outside the default
+17800 block. Preserve stderr, source revision, lockfile, settings, exit
+status and evidence of fixture cleanup alongside each JSON file.
+
+| Scenario | Start of churn | Start of recovery timing | Expected evidence |
+|---|---|---|---|
+| `reshard` | Before moving the key with MIGRATE | After MIGRATE returns | One key moved, a different owner after handoff, useful work in recovery |
+| `failover` | Before killing the owning primary | After the kill returns | The killed fixture node matches the old owner, a new owner converges, useful work resumes |
+
+The offline check requires both clients to report the same owner change,
+event duration and convergence time. Stable work must succeed without errors.
+Warmup client errors are diagnostic. Churn and recovery can include client
+errors. Errors after the confirmed trigger require a later success. Any
+invalid payload or unresolved request disqualifies the pair. Keep failed
+files for diagnosis. A client with no churn successes must report null churn
+tails and deltas. Missing redis-rs hooks must remain null. Configured
+protocols and policies can differ under client defaults.
+
+A file alone cannot establish the process deadline, teardown, wire protocol,
+or which node answered a particular request. For a bounded smoke, record the
+outer time limit and reject timeouts, nonzero exits, missing windows and
+surviving fixture processes or listeners separately. The default 15-second
+topology timeout covers convergence only. The validator checks consistency
+of the reported counters and times without imposing a latency threshold.
+
+The fixture uses the v1 [Rust aggregate](src/churn.rs) with synthetic counts
+and [policy values](src/churn_policy.rs). It contains no measured results.
+
 ### Churn correctness and failure accounting
 
 Churn JSON now declares `schema_version: 1` (previous churn output was
