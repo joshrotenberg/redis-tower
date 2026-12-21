@@ -299,6 +299,29 @@ fn pipeline_key(worker_id: usize, index: usize) -> String {
     format!("bench:pipe:{worker_id}:{index}")
 }
 
+async fn tower_pipeline(
+    connection: &mut impl redis_tower::PipelineExecutor,
+    context: &WorkerContext,
+) -> bool {
+    let mut pipeline = Pipeline::new();
+    for index in 0..context.pipeline_commands {
+        // Unconditional SET must return +OK. The legacy parser also accepts
+        // null and bulk replies for conditional SET and SET GET.
+        pipeline = pipeline.push(
+            TSet::new(
+                pipeline_key(context.worker_id, index),
+                context.payload.as_ref(),
+            )
+            .with_outcome(),
+        );
+    }
+    // A completed round trip can still contain a rejected SET or a parse error.
+    pipeline
+        .execute(connection)
+        .await
+        .is_ok_and(|results| results.len() == context.pipeline_commands && !results.has_errors())
+}
+
 async fn tower_loop(client: RedisClient, addr: String, context: WorkerContext) -> WorkerResult {
     let mut histogram = new_histogram();
     let mut sequence = context.worker_id as u64;
@@ -326,16 +349,7 @@ async fn tower_loop(client: RedisClient, addr: String, context: WorkerContext) -
                 Ok(Some(value)) if value.as_ref() == context.payload.as_bytes()
             ),
             Workload::Pipeline => match pipeline_connection.as_mut() {
-                Some(connection) => {
-                    let mut pipeline = Pipeline::new();
-                    for index in 0..context.pipeline_commands {
-                        pipeline = pipeline.push(TSet::new(
-                            pipeline_key(context.worker_id, index),
-                            context.payload.as_ref(),
-                        ));
-                    }
-                    pipeline.execute(connection).await.is_ok()
-                }
+                Some(connection) => tower_pipeline(connection, &context).await,
                 None => false,
             },
         };
@@ -630,6 +644,55 @@ pub async fn prepopulate(addr: &str, payload: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tower_pipeline_counts_only_complete_successful_batches() {
+        use redis_tower_core::{Frame, RedisError};
+
+        struct Replies(Result<Vec<Frame>, RedisError>);
+
+        impl redis_tower::PipelineExecutor for Replies {
+            async fn execute_pipeline(
+                &mut self,
+                frames: Vec<Frame>,
+            ) -> Result<Vec<Frame>, RedisError> {
+                assert_eq!(frames.len(), 2);
+                std::mem::replace(&mut self.0, Err(RedisError::ConnectionClosed))
+            }
+        }
+
+        let context = WorkerContext::new(
+            0,
+            Workload::Pipeline,
+            Arc::from("v"),
+            2,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Instant::now(),
+        );
+        let mut histogram = new_histogram();
+        let ok = || Frame::SimpleString("OK".into());
+        let rejected = || Frame::Error("OOM command not allowed".into());
+        for (reply, expected) in [
+            (Ok(vec![ok(), ok()]), true),
+            (Ok(vec![ok(), rejected()]), false),
+            (Ok(vec![rejected(), rejected()]), false),
+            (Ok(vec![Frame::Integer(1), ok()]), false),
+            (Ok(vec![Frame::Null, ok()]), false),
+            (Ok(vec![Frame::BulkString(Some("OK".into())), ok()]), false),
+            (Ok(vec![ok()]), false),
+            (Err(RedisError::ConnectionClosed), false),
+        ] {
+            let started = Instant::now();
+            let succeeded = tower_pipeline(&mut Replies(reply), &context).await;
+            assert_eq!(succeeded, expected);
+            record_outcome(&mut histogram, &context, started, succeeded);
+        }
+        assert_eq!(context.batches.load(Ordering::Relaxed), 1);
+        assert_eq!(context.errors.load(Ordering::Relaxed), 7);
+        assert_eq!(histogram.len(), 1);
+    }
 
     /// Exercise the real workers, not just a standalone validation helper.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

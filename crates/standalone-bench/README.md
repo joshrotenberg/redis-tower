@@ -73,6 +73,10 @@ For GET and SET, one batch is one command, so batches/s and commands/s are the
 same. For the pipeline workload, latency and batches/s describe the complete
 batch while commands/s multiplies by `commands_per_batch`. Reporting both
 prevents a 100-command batch from being mislabeled as a single command.
+The `redis-tower` explicit pipeline row counts one successful batch only when
+every queued SET returns `+OK`. A missing reply, a command error or
+a failed round trip counts as one failed batch and contributes no successful
+commands or latency sample. Older runs could count rejected commands as successes.
 
 The redis-tower multiplexed pipeline row uses its production auto-pipelining
 path by issuing the configured commands concurrently; the other pipeline rows
