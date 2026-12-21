@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ConnectionPool<RedisConnection>::checkout` for exclusive WATCH, read and
+  transaction retries, with verified release or retirement on drop (#783)
 - declarative connection-local setup retained by built-in address, URL, and
   credential factories across standalone reconnects
 

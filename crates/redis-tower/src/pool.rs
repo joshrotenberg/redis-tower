@@ -36,6 +36,9 @@
 //! # }
 //! ```
 
+mod checkout;
+pub use checkout::PooledConnection;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -1026,6 +1029,19 @@ where
         budget: AcquisitionBudget,
     ) -> Result<InflightReservation<'_, S>, RedisError> {
         let admission = PoolAdmission::try_new(&self.admission_state)?;
+        self.select_slot(budget, |slot, index| {
+            InflightReservation::new(slot, index, admission)
+        })
+        .await
+    }
+
+    /// Apply the reservation change under the topology lock so the idle
+    /// reaper cannot take the selected slot before its count is incremented.
+    async fn select_slot<'a, T>(
+        &'a self,
+        budget: AcquisitionBudget,
+        reserve: impl FnOnce(&'a PoolSlot<S>, usize) -> T,
+    ) -> Result<T, RedisError> {
         loop {
             let topology = self.topology_read();
             let active: Vec<usize> = self
@@ -1055,8 +1071,7 @@ where
                         })
                         .expect("active slots are non-empty"),
                 };
-                let reservation =
-                    InflightReservation::new(&self.connections[index], index, admission);
+                let reservation = reserve(&self.connections[index], index);
                 drop(topology);
                 return Ok(reservation);
             }
@@ -1071,6 +1086,9 @@ where
             };
             match grown {
                 Ok(Some(_)) => {}
+                // Another caller may have replaced a retired slot while this
+                // reservation was waiting for the scale lock.
+                Ok(None) if self.current_size() > 0 => continue,
                 Ok(None) => {
                     self.record_acquisition(budget.elapsed(), false);
                     return Err(RedisError::ConnectionClosed);
@@ -1099,6 +1117,26 @@ where
         reservation: &mut InflightReservation<'a, S>,
         budget: AcquisitionBudget,
     ) -> Result<(usize, MutexGuard<'a, Option<S>>), RedisError> {
+        loop {
+            let (index, guard) = self.acquire_once(reservation, budget).await?;
+            if guard.is_some() {
+                self.record_acquisition(budget.elapsed(), false);
+                return Ok((index, guard));
+            }
+            // A checkout ahead of us retired this socket. No request has
+            // been sent. Pick another slot or grow within the original budget.
+            drop(guard);
+            // Already admitted work can finish even if close() has started.
+            self.select_slot(budget, |slot, index| reservation.transfer_to(slot, index))
+                .await?;
+        }
+    }
+
+    async fn acquire_once<'a>(
+        &'a self,
+        reservation: &mut InflightReservation<'a, S>,
+        budget: AcquisitionBudget,
+    ) -> Result<(usize, MutexGuard<'a, Option<S>>), RedisError> {
         let preferred = reservation.index();
 
         if budget.request_expired() {
@@ -1113,7 +1151,6 @@ where
                 self.record_acquisition(budget.elapsed(), true);
                 return Err(RedisError::CommandTimeout);
             }
-            self.record_acquisition(budget.elapsed(), false);
             return Ok((preferred, guard));
         }
 
@@ -1140,7 +1177,6 @@ where
                 }
                 reservation.transfer_to(&self.connections[i], i);
                 drop(topology);
-                self.record_acquisition(budget.elapsed(), false);
                 return Ok((i, guard));
             }
         }
@@ -1165,7 +1201,6 @@ where
                                 return Err(error);
                             }
                         };
-                        self.record_acquisition(budget.elapsed(), false);
                         return Ok((index, guard));
                     }
                     // An idle reaper removed the newly activated slot before
@@ -1199,8 +1234,33 @@ where
                 return Err(error);
             }
         };
-        self.record_acquisition(budget.elapsed(), false);
         Ok((preferred, guard))
+    }
+
+    /// Apply the same idle PING and replacement policy to commands and checkouts.
+    async fn check_idle(&self, index: usize, connection: &mut S) -> Result<(), RedisError>
+    where
+        S: RedisExecutor,
+    {
+        let slot = &self.connections[index];
+        if self.health_check_interval_ms > 0
+            && now_millis().saturating_sub(slot.last_used.load(Ordering::Acquire))
+                >= self.health_check_interval_ms
+            && let Err(error) = connection.execute(Ping::new()).await
+        {
+            self.record_health_check_failed();
+            let Some(factory) = &self.factory else {
+                return Err(error);
+            };
+            *connection = factory.create().await?;
+            slot.last_used.store(now_millis(), Ordering::Release);
+            slot.health
+                .store(PoolHealthState::Unknown.as_u8(), Ordering::Release);
+            slot.replication_lag_bytes
+                .store(u64::MAX, Ordering::Release);
+            self.record_connection_replaced();
+        }
+        Ok(())
     }
 
     fn record_acquisition(&self, duration: Duration, timed_out: bool) {
@@ -1978,40 +2038,7 @@ where
             let (idx, mut conn) = inner.acquire(&mut reservation, budget).await?;
             let connection = conn.as_mut().ok_or(RedisError::ConnectionClosed)?;
 
-            // Lazy health check: PING if idle beyond the threshold.
-            // Gate the syscall behind the interval check to avoid calling
-            // SystemTime::now() on every execute when health checks are disabled.
-            if inner.health_check_interval_ms > 0 {
-                let last = inner.connections[idx].last_used.load(Ordering::Acquire);
-                let now = now_millis();
-                if now.saturating_sub(last) >= inner.health_check_interval_ms
-                    && let Err(ping_err) = connection.execute(Ping::new()).await
-                {
-                    inner.record_health_check_failed();
-                    // PING failed. Attempt to replace the dead slot via the factory.
-                    if let Some(ref factory) = inner.factory {
-                        match factory.create().await {
-                            Ok(fresh) => {
-                                *connection = fresh;
-                                inner.connections[idx]
-                                    .last_used
-                                    .store(now_millis(), Ordering::Release);
-                                inner.connections[idx]
-                                    .health
-                                    .store(PoolHealthState::Unknown.as_u8(), Ordering::Release);
-                                inner.record_connection_replaced();
-                            }
-                            Err(replace_err) => {
-                                drop(conn);
-                                return Err(replace_err);
-                            }
-                        }
-                    } else {
-                        drop(conn);
-                        return Err(ping_err);
-                    }
-                }
-            }
+            inner.check_idle(idx, connection).await?;
 
             let result = connection.execute(cmd).await;
             if inner.health_check_interval_ms > 0 || inner.idle_timeout_ms.is_some() {
@@ -2062,42 +2089,7 @@ where
         let (idx, mut conn) = self.inner.acquire(&mut reservation, budget).await?;
         let connection = conn.as_mut().ok_or(RedisError::ConnectionClosed)?;
 
-        // Lazy health check: PING if idle beyond the threshold.
-        // Gate the syscall behind the interval check to avoid calling
-        // SystemTime::now() on every execute when health checks are disabled.
-        if self.inner.health_check_interval_ms > 0 {
-            let last = self.inner.connections[idx]
-                .last_used
-                .load(Ordering::Acquire);
-            let now = now_millis();
-            if now.saturating_sub(last) >= self.inner.health_check_interval_ms
-                && let Err(ping_err) = connection.execute(Ping::new()).await
-            {
-                self.inner.record_health_check_failed();
-                // PING failed. Attempt to replace the dead slot via the factory.
-                if let Some(ref factory) = self.inner.factory {
-                    match factory.create().await {
-                        Ok(fresh) => {
-                            *connection = fresh;
-                            self.inner.connections[idx]
-                                .last_used
-                                .store(now_millis(), Ordering::Release);
-                            self.inner.connections[idx]
-                                .health
-                                .store(PoolHealthState::Unknown.as_u8(), Ordering::Release);
-                            self.inner.record_connection_replaced();
-                        }
-                        Err(replace_err) => {
-                            drop(conn);
-                            return Err(replace_err);
-                        }
-                    }
-                } else {
-                    drop(conn);
-                    return Err(ping_err);
-                }
-            }
-        }
+        self.inner.check_idle(idx, connection).await?;
 
         let result = connection.execute(cmd).await;
         if self.inner.health_check_interval_ms > 0 || self.inner.idle_timeout_ms.is_some() {

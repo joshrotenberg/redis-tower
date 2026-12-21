@@ -89,9 +89,9 @@ use crate::transaction::TransactionExecutor;
 ///
 /// Direct [`Transaction`](crate::Transaction) values are supported;
 /// for workflows requiring exclusive connection access across separate calls,
-/// use [`RedisConnection`] directly. A [`ConnectionPool`](crate::pool::ConnectionPool)
-/// dispatches each command independently and cannot preserve connection-local
-/// state across calls.
+/// use [`RedisConnection`] directly or reserve a standalone slot with
+/// [`ConnectionPool::checkout`](crate::ConnectionPool::checkout). Calling
+/// `pool.execute` separately for each command can switch connections.
 ///
 /// # Blocking commands
 ///
@@ -147,7 +147,7 @@ use crate::transaction::TransactionExecutor;
 /// rejected before WATCH because their read/build window spans separate queue
 /// submissions. A direct [`Transaction`](crate::Transaction) may include WATCH
 /// when its body is already known; read/compute/build retries require a
-/// dedicated [`RedisConnection`].
+/// dedicated [`RedisConnection`] or a [`crate::PooledConnection`].
 ///
 /// Do **not** drive a transaction with the raw `Multi`/`Exec` command builders
 /// over [`execute`](Self::execute): each `execute` is an independent
