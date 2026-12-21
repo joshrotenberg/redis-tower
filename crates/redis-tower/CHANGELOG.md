@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - require `metrics` 0.24.4 for the `metrics` feature; the metrics layer uses
   `description:`/`unit:` macro arguments that 0.24.0–0.24.3 reject, so those
   versions satisfied the old requirement but failed to compile
+- report the first transaction queue error when `EXEC` fails on a standard
+  or cached multiplexed client (#784)
 
 ## [0.1.4](https://github.com/joshrotenberg/redis-tower/compare/redis-tower-v0.1.3...redis-tower-v0.1.4) - 2026-10-01
 
