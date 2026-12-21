@@ -27,16 +27,16 @@ matches the current source tree.
 
 ### Compiled integration inventory
 
-The scoreboard-scoped packages compile **761 integration tests** across **46 test binaries**. **213** tests are marked `#[ignore]` because they need explicit infrastructure; workflow selectors, rather than the annotation alone, determine whether they run.
+The scoreboard-scoped packages compile **787 integration tests** across **48 test binaries**. **216** tests are marked `#[ignore]` because they need explicit infrastructure; workflow selectors, rather than the annotation alone, determine whether they run.
 
 | Surface | Package | Binaries | Compiled | `#[ignore]` | Pull request | Scheduled | No workflow selector |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Standalone | `redis-tower` | 33 | 524 | 0 | 524 | 229 | 0 |
-| Cluster | `redis-tower-cluster` | 3 | 112 | 106 | 112 | 0 | 0 |
-| Sentinel | `redis-tower-sentinel` | 2 | 88 | 88 | 88 | 0 | 0 |
+| Standalone | `redis-tower` | 35 | 547 | 0 | 547 | 229 | 0 |
+| Cluster | `redis-tower-cluster` | 3 | 114 | 108 | 114 | 0 | 0 |
+| Sentinel | `redis-tower-sentinel` | 2 | 89 | 89 | 89 | 0 | 0 |
 | Modules | `redis-tower-modules` | 7 | 21 | 19 | 21 | 19 | 0 |
 | Distributed primitives | `redis-tower-primitives` | 1 | 16 | 0 | 16 | 0 | 0 |
-| **Total** |  | **46** | **761** | **213** | **761** | **248** | **0** |
+| **Total** |  | **48** | **787** | **216** | **787** | **248** | **0** |
 
 Counts are unique compiled tests. A test selected by both pull-request and scheduled workflows appears in both cadence columns, but only once in the compiled total.
 

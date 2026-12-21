@@ -68,6 +68,14 @@ impl SentinelClientBuilder {
         self
     }
 
+    /// Set the combined connection setup and ROLE timeout per candidate master.
+    /// Defaults to two seconds. Applies to initial discovery and rediscovery.
+    /// A timeout skips the candidate and moves on to the next sentinel.
+    pub fn node_check_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.node_check_timeout(timeout);
+        self
+    }
+
     /// Set the TLS configuration for sentinel connections.
     ///
     /// Requires the `tls-rustls` or `tls-native-tls` feature.
