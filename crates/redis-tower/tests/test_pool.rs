@@ -33,6 +33,50 @@ async fn pool_set_get() {
     pool.execute(Del::new(k)).await.unwrap();
 }
 
+#[tokio::test]
+async fn checked_out_transactions_retry_without_losing_an_update() {
+    use redis_tower::{Transaction, transaction_with_retries};
+    use tokio::sync::Barrier;
+
+    let addr = common::redis_addr().await.to_string();
+    let pool = ConnectionPool::connect(2, || RedisConnection::connect(&addr))
+        .await
+        .unwrap();
+    let key = "test:pool:checked-out-counter";
+    pool.execute(Set::new(key, "0")).await.unwrap();
+    let both_read = Barrier::new(2);
+
+    let increment = || async {
+        let mut lease = pool.checkout().await.unwrap();
+        let mut attempts = 0;
+        transaction_with_retries(&mut lease, [key], 2, async |conn| {
+            let old = conn.execute(Get::new(key)).await?.unwrap();
+            let value = std::str::from_utf8(&old).unwrap().parse::<u64>().unwrap();
+            attempts += 1;
+            if attempts == 1 {
+                // Both first attempts read 0 before either can commit.
+                both_read.wait().await;
+            }
+            Ok(Transaction::new().push(Set::new(key, (value + 1).to_string())))
+        })
+        .await
+        .unwrap();
+        lease.release().await.unwrap();
+        attempts
+    };
+    let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(increment(), increment())
+    })
+    .await
+    .unwrap();
+    assert_eq!(a + b, 3);
+    assert_eq!(
+        pool.execute(Get::new(key)).await.unwrap(),
+        Some(Bytes::from_static(b"2"))
+    );
+    pool.execute(Del::new(key)).await.unwrap();
+}
+
 /// 100 concurrent tasks against a pool of 5 connections.
 /// All tasks must complete and return correct values.
 #[tokio::test]

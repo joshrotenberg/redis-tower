@@ -227,6 +227,33 @@ Pool guidance:
   level concurrency limit rather than letting callers grow without bound.
 - Use a stable, unique `PoolConfig::name`; it becomes the pool metrics label.
 
+### Exclusive WATCH transactions
+
+Use `pool.checkout().await?` on a standalone pool and pass the guard to
+`transaction_with_retries`. Every read and the transaction use the same
+connection. Ordinary calls to `pool.execute` can select different slots.
+If all slots are busy and the pool cannot grow, a command waits on its
+selected slot even if another becomes available first. Keep checkouts
+short and set an acquisition timeout when mixing these workloads.
+
+A checkout uses the acquisition timeout and counts as in flight until
+released. Avoid acquiring another slot inside a checkout. Shutdown waits
+for outstanding guards. Pool-wide `health_check` and `reauthenticate_all`
+wait on busy slots, so one long checkout can delay readiness or rotation on
+subsequent slots. The periodic health prober skips busy slots.
+
+Call `guard.release().await` even after a transaction error. It checks for
+an OK reply to UNWATCH. Handle cleanup errors separately. A failed release
+does not imply that EXEC failed, and retrying can duplicate a committed
+write. A failed or cancelled release, or dropping a guard directly, retires
+the socket. Waiters retry slot selection within the original acquisition
+budget. A retained factory can replenish capacity on demand.
+Pools built with `connect`, `connect_with_config` or `from_connections`
+permanently lose retired slots. Prefer `connect_with_factory` if callers can
+be cancelled. Save the transaction result before using `?` so ordinary
+errors still allow release. Bound the whole operation, including cleanup. Use a
+dedicated connection for subscriptions, blocking commands and session changes.
+
 Inspect `pool.stats()` for current/min/max size, idle and in-flight counts,
 active-probe health, replication lag, and cumulative idle reaping. Acquisition
 wait increasing while Redis command latency stays flat indicates pool
