@@ -166,7 +166,7 @@ fn run() -> Result<(), String> {
 fn prepare_dependencies(workspace: &Path) -> Result<(), String> {
     let status = Command::new("cargo")
         .current_dir(workspace)
-        .arg("fetch")
+        .args(["fetch", "--locked"])
         .stdout(Stdio::null())
         .status()
         .map_err(|error| format!("start cargo fetch: {error}"))?;

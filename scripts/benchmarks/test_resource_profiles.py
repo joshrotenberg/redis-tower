@@ -1,9 +1,15 @@
 """Executable contracts for resource profile identity and accounting."""
 import copy
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
+
+import validate_resource_results as resources
 
 ROOT = Path(__file__).resolve().parents[2]
 FILTER = ROOT / 'crates/resource-bench/validate-probe-result.jq'
@@ -96,6 +102,92 @@ class ResourceProfiles(unittest.TestCase):
                 cpu['drain_seconds'] = 1
             with self.subTest(mutation=mutation):
                 self.assertFalse(self.accepts(report))
+
+
+class ResourceArchives(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.results = Path(temp.name)
+        template = json.loads((FILTER.parent / 'tests/fixtures/probe-valid.json').read_text())
+        inputs = dict(template['config'], build_runs=1)
+        env = {'RESOURCE_' + name.upper(): str(inputs[name]) for name in resources.FIELDS}
+        with patch.dict(os.environ, env, clear=True):
+            resources.run(self.results, record=True)
+        for name, value in [('Cargo.lock', 'lock'), ('source-sha.txt', 'a' * 40),
+                            ('redis-version.txt', 'Redis'), ('cargo-version.txt', 'cargo'),
+                            ('rust-version.txt', 'rust')]:
+            (self.results / name).write_text(value + '\n', encoding='utf-8')
+        artifacts = []
+        for client, dependency in resources.SUBJECTS.items():
+            report = copy.deepcopy(template)
+            report['client'] = client
+            if client != 'redis-tower':
+                report['policy'].update(client_path='redis-rs-multiplexed' if client == 'redis-rs' else 'fred',
+                                        socket_policy='redis-rs-default' if client == 'redis-rs' else 'fred-default-uninspected',
+                                        tcp_nodelay=False if client == 'redis-rs' else None, keepalive=None)
+                report['client_features'].update(harness_feature='client-' + client,
+                                                 dependency_features=['tokio-comp'] if client == 'redis-rs' else ['i-keys'])
+            self.write(client + '.json', report)
+            artifacts.append(dict(client=client, dependency=dependency, dependency_version='1',
+                                  client_features=report['client_features'], clean_build_seconds=[1],
+                                  resolved_dependency_graph='$WORKSPACE [build-dependencies]',
+                                  stripped_binary_bytes=1, unstripped_binary_bytes=2))
+        self.build = dict(schema_version=3, os='linux', arch='x86_64', git_dirty=False,
+                          cargo_version='cargo', rustc_version='rust', git_sha='a' * 40,
+                          cargo_lock_sha256=hashlib.sha256(b'lock\n').hexdigest(), runs_per_client=1,
+                          resolved_dependency_versions=dict.fromkeys(resources.SUBJECTS.values(), '1'),
+                          artifacts=artifacts)
+        self.write('build-footprint.json', self.build)
+        for client in ('redis-rs', 'redis-tower-mux'):
+            self.write(client + '-matched.json', matched(client))
+
+    def write(self, name, data):
+        (self.results / name).write_text(json.dumps(data), encoding='utf-8')
+
+    def test_roundtrip_and_exact_contents(self):
+        resources.run(self.results)
+        resources.run(self.results, verify=True)
+        with self.assertRaises(ValueError):
+            resources.run(self.results)
+        (self.results / 'redis-version.txt').write_text('changed', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'manifest mismatch'):
+            resources.run(self.results, verify=True)
+
+    def test_build_provenance_is_bound_to_recorded_inputs(self):
+        for key, wrong in [('git_dirty', True), ('git_sha', 'b' * 40), ('cargo_lock_sha256', '0' * 64),
+                           ('runs_per_client', 2), ('rustc_version', 'different'),
+                           ('artifacts', self.build['artifacts'][:1] * 3)]:
+            self.write('build-footprint.json', {**self.build, key: wrong})
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                resources.run(self.results)
+            self.assertFalse((self.results / 'weekly-manifest.json').exists())
+
+    def test_wrong_subject_profile_and_config(self):
+        baseline = (self.results / 'redis-rs.json').read_text()
+        for value in [(self.results / 'fred.json').read_text(), json.dumps(matched('redis-rs')),
+                      baseline + baseline, baseline.replace('"warmup_secs": 0', '"warmup_secs": 3'),
+                      baseline.replace('"errors": 0', '"errors": 1'),
+                      baseline.replace('"errors": 0', '"errors": 1, "errors": 0')]:
+            self.assertNotEqual(value, baseline)
+            (self.results / 'redis-rs.json').write_text(value)
+            with self.assertRaises(ValueError):
+                resources.run(self.results)
+            self.assertFalse((self.results / 'weekly-manifest.json').exists())
+
+    def test_missing_unexpected_and_linked_files(self):
+        original = self.results / 'redis-rs.json'
+        extra = self.results / 'extra.json'
+        extra.write_bytes(original.read_bytes())
+        with self.assertRaises(ValueError):
+            resources.run(self.results)
+        extra.unlink()
+        original.unlink()
+        with self.assertRaises(ValueError):
+            resources.run(self.results)
+        original.symlink_to('fred.json')
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            resources.run(self.results)
 
 
 if __name__ == '__main__':

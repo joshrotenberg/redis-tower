@@ -123,12 +123,17 @@ WEEKLY_MANIFEST = "weekly-manifest.json"
 
 def weekly_manifest(result_dir: Path, package: str, *, verify: bool) -> bytes:
     """Derive an exact package inventory without trusting paths from the archive."""
-    artifact_manifest._require_result_directory(result_dir)
     files = {"Cargo.lock", "configuration.json", "source-sha.txt", "dependencies.json",
              "redis-version.txt", "rust-version.txt", "cargo-version.txt",
              f"{package}.json", f"{package}.log"}
     if package == "cluster-bench":
         files.update({"cluster-bench-replica.json", "cluster-bench-replica.log"})
+    return inventory_bytes(result_dir, package, files, verify=verify)
+
+
+def inventory_bytes(result_dir: Path, package: str, files: set[str], *, verify: bool) -> bytes:
+    """Require the package's exact file set before hashing any input."""
+    artifact_manifest._require_result_directory(result_dir)
     expected = files | {WEEKLY_MANIFEST} if verify else files
     actual = {entry.name for entry in result_dir.iterdir()}
     if actual != expected:
