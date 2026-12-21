@@ -80,10 +80,22 @@ separates `SetStatus::{Applied, NotApplied}` from
 | Builder mode | `status` | `previous` |
 |---|---|---|
 | ordinary `SET` | `Applied` | `NotRequested` |
-| `NX` / `XX` without `GET` | `Applied` or `NotApplied` from `OK` / null | `NotRequested` |
+| Any condition without `GET` | `Applied` or `NotApplied` from `OK` / null | `NotRequested` |
 | ordinary `SET GET` | always `Applied` | `Missing` or `Value` |
 | `NX GET` | `Applied` when missing; otherwise `NotApplied` | `Missing` or `Value` |
-| `XX GET` | `NotApplied` when missing; otherwise `Applied` | `Missing` or `Value` |
+| `XX GET` | `Applied` when present | `Missing` or `Value` |
+| `IFEQ` / `IFDEQ` with `GET` | `Applied` on a match | `Missing` or `Value` |
+| `IFNE` / `IFDNE` with `GET` | `Applied` on a mismatch or missing key | `Missing` or `Value` |
+
+Use `keep_ttl()` on Redis 6.0+ or absolute Unix times with `exat(seconds)`
+and `pxat(milliseconds)` on Redis 6.2+. The last expiry option wins.
+Likewise, each new condition replaces the previous one.
+
+On Redis 8.4+, `Set::new("lease", "new").if_eq("old").keep_ttl().with_outcome()`
+compares the previous bytes before replacing them. Use `if_ne` for inequality.
+`if_digest_eq` and `if_digest_ne` return a `Result` so invalid input is rejected
+before transmission. Pass 16 hex digits from `DIGEST`. With `GET`, the client
+computes the digest of the returned bytes to determine the outcome.
 
 The [strings](https://docs.rs/redis-tower-commands/latest/redis_tower_commands/strings/),
 [hashes](https://docs.rs/redis-tower-commands/latest/redis_tower_commands/hashes/),
