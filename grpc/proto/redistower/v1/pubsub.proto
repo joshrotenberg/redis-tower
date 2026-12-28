@@ -1,0 +1,68 @@
+// Pub/Sub. Track B.
+syntax = "proto3";
+
+package redistower.v1;
+
+service PubSub {
+  // SUBSCRIBE and PSUBSCRIBE on a connection that belongs to this call.
+  //
+  // The subscription set is fixed for the call. Cancel the call to
+  // unsubscribe: the server closes the connection, which removes every
+  // subscription on the Redis side.
+  //
+  // Delivery is at most once and nothing is stored. Redis pub/sub has no
+  // backpressure, so the server keeps a bounded buffer per call
+  // (`buffer_limit`). A subscriber that falls further behind than that is not
+  // given a stream with a silent gap: it receives everything buffered up to
+  // the point of overflow, in order, and then the call ends with
+  // `RESOURCE_EXHAUSTED` (reason `SLOW_SUBSCRIBER`). Every message between
+  // `Subscribed` and the end of the stream was delivered; what was published
+  // after the stream ended was not.
+  rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
+  // PUBLISH channel message
+  rpc Publish(PublishRequest) returns (PublishResponse);
+}
+
+message SubscribeRequest {
+  // SUBSCRIBE channels. At least one channel or pattern is required.
+  repeated bytes channels = 1;
+  // PSUBSCRIBE globs.
+  repeated bytes patterns = 2;
+  // Messages the server may hold for this call while the caller is not
+  // reading. Absent means 1024; values are clamped to 1..=65536.
+  optional uint32 buffer_limit = 3;
+}
+
+message SubscribeResponse {
+  oneof event {
+    // Sent once, first, when Redis has confirmed every subscription. A
+    // message published after the caller has read this is delivered; one
+    // published before may not be.
+    Subscribed subscribed = 1;
+    PubSubMessage message = 2;
+  }
+}
+
+message Subscribed {}
+
+// Ephemeral: delivered at most once and never stored. Deliberately a
+// different type from `StreamEntry`, which is durable.
+message PubSubMessage {
+  bytes channel = 1;
+  bytes payload = 2;
+  // The pattern that matched, for a pattern subscription. A message that
+  // matches both a channel and a pattern subscription arrives twice, once
+  // with this set and once without, as it does from Redis.
+  optional bytes pattern = 3;
+}
+
+message PublishRequest {
+  bytes channel = 1;
+  bytes payload = 2;
+}
+
+message PublishResponse {
+  // Subscribers that received the message on this node. Zero is not an
+  // error: nobody was listening and the message is gone.
+  uint64 receivers = 1;
+}

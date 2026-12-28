@@ -1,0 +1,89 @@
+// Transactions. Track A (M3).
+//
+// There is no WATCH RPC. WATCH only means something between a read and an
+// EXEC on one connection, and a gRPC call has no connection to hold: two
+// calls from one client may reach Redis over different connections, or
+// through different proxies. Instead the caller states what it read, as
+// `conditions`, and `Exec` checks that it is still so at the moment the batch
+// commits. See `findings/track-a.md`.
+syntax = "proto3";
+
+package redistower.v1;
+
+import "redistower/v1/common.proto";
+import "redistower/v1/hashes.proto";
+import "redistower/v1/scripting.proto";
+import "redistower/v1/sorted_sets.proto";
+import "redistower/v1/strings.proto";
+
+service Transactions {
+  // MULTI, the given commands, EXEC: one atomic batch. No command from
+  // another client runs between two commands of the batch.
+  //
+  // The whole request is validated before anything is sent: one malformed
+  // command is `INVALID_ARGUMENT` and none of the batch runs.
+  //
+  // Atomic is not all-or-nothing. A command that fails when it runs (the
+  // wrong type of key, for example) is reported in its place in `replies`,
+  // and the commands around it still take effect. That is Redis's rule.
+  //
+  // With `conditions`, the batch runs only if every condition holds when it
+  // commits. Otherwise nothing runs and the call ends with `ABORTED`, reason
+  // `CONDITION_FAILED`: what the caller read is stale, and it should read
+  // again and decide again. `ErrorInfo.metadata["condition"]` is the index of
+  // a condition that did not hold, when that is known.
+  rpc Exec(ExecRequest) returns (ExecResponse);
+}
+
+message ExecRequest {
+  // At least one. They run in this order.
+  repeated ExecCommand commands = 1;
+  // What must still be true for the batch to run. Empty for a plain batch.
+  repeated ExecCondition conditions = 2;
+}
+
+// One command of a batch: the request message of the matching unary RPC.
+message ExecCommand {
+  oneof command {
+    GetRequest get = 1;
+    SetRequest set = 2;
+    MgetRequest mget = 3;
+    HgetallRequest hgetall = 4;
+    ZrangeRequest zrange = 5;
+    ZrangeWithScoresRequest zrange_with_scores = 6;
+    EvalRequest eval = 7;
+  }
+}
+
+// "`Strings.Get` on this key still returns what it returned to me."
+//
+// Copy `value` from the `GetResponse` the decision was based on: present
+// with the value that was read, or absent when the key did not exist.
+//
+// A condition also fails if the key is written while the batch is
+// committing, even when the write stores the same value again.
+message ExecCondition {
+  bytes key = 1;
+  optional bytes value = 2;
+}
+
+message ExecResponse {
+  // One reply per command, in request order.
+  repeated ExecReply replies = 1;
+}
+
+// The response message of the matching unary RPC, or the error that command
+// raised when it ran.
+message ExecReply {
+  oneof reply {
+    GetResponse get = 1;
+    SetResponse set = 2;
+    MgetResponse mget = 3;
+    HgetallResponse hgetall = 4;
+    ZrangeResponse zrange = 5;
+    ZrangeWithScoresResponse zrange_with_scores = 6;
+    EvalResponse eval = 7;
+    // This command failed; the others still ran.
+    ErrorValue error = 15;
+  }
+}

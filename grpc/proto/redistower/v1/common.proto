@@ -1,0 +1,59 @@
+// Shared messages. Owned by the lead session: tracks add their own files and
+// do not edit this one.
+syntax = "proto3";
+
+package redistower.v1;
+
+// One element of a list in which elements may be absent.
+//
+// proto3 cannot mark an element of a `repeated` field as optional, so replies
+// such as MGET wrap each element.
+message OptionalBytes {
+  optional bytes value = 1;
+}
+
+// A reply whose shape is not known statically (EVAL, FCALL, module commands).
+//
+// This is the escape hatch. A command belongs here only when its reply cannot
+// be given a fixed message type.
+message Value {
+  oneof kind {
+    Null null = 1;
+    // Bulk or verbatim string. Binary safe.
+    bytes data = 2;
+    // Simple (status) string such as `OK`.
+    string status = 3;
+    sint64 integer = 4;
+    double double = 5;
+    bool boolean = 6;
+    // Arbitrary-precision integer, in decimal.
+    string big_number = 7;
+    ValueList array = 8;
+    ValueList set = 9;
+    ValueMap map = 10;
+    // An error carried inside a reply, such as one element of an EXEC result.
+    // A command that fails outright returns a gRPC status instead.
+    ErrorValue error = 11;
+  }
+}
+
+message Null {}
+
+message ValueList {
+  repeated Value values = 1;
+}
+
+message ValueMap {
+  repeated ValueEntry entries = 1;
+}
+
+message ValueEntry {
+  Value key = 1;
+  Value value = 2;
+}
+
+message ErrorValue {
+  // The leading word of the Redis error, such as `WRONGTYPE`.
+  string prefix = 1;
+  string message = 2;
+}

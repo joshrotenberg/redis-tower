@@ -1,0 +1,58 @@
+// String commands. Track A.
+syntax = "proto3";
+
+package redistower.v1;
+
+import "google/protobuf/duration.proto";
+import "redistower/v1/common.proto";
+
+service Strings {
+  // GET key
+  rpc Get(GetRequest) returns (GetResponse);
+  // SET key value [NX | XX] [PX milliseconds]
+  rpc Set(SetRequest) returns (SetResponse);
+  // MGET key [key ...]
+  rpc Mget(MgetRequest) returns (MgetResponse);
+}
+
+message GetRequest {
+  bytes key = 1;
+}
+
+message GetResponse {
+  // Absent when the key does not exist.
+  optional bytes value = 1;
+}
+
+message SetRequest {
+  bytes key = 1;
+  bytes value = 2;
+  // Time to live. Absent means the key does not expire. Millisecond
+  // precision: one unit replaces the EX and PX spellings.
+  google.protobuf.Duration ttl = 3;
+  SetCondition condition = 4;
+}
+
+enum SetCondition {
+  // Always write.
+  SET_CONDITION_UNSPECIFIED = 0;
+  // NX: write only if the key does not exist.
+  SET_CONDITION_IF_ABSENT = 1;
+  // XX: write only if the key already exists.
+  SET_CONDITION_IF_EXISTS = 2;
+}
+
+message SetResponse {
+  // False when `condition` was not met. Redis reports this as a nil reply,
+  // which is also how GET reports a missing key; here it is a boolean.
+  bool applied = 1;
+}
+
+message MgetRequest {
+  repeated bytes keys = 1;
+}
+
+message MgetResponse {
+  // One element per requested key, in request order.
+  repeated OptionalBytes values = 1;
+}

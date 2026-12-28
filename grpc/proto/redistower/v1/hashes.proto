@@ -1,0 +1,24 @@
+// Hash commands. Track A.
+syntax = "proto3";
+
+package redistower.v1;
+
+service Hashes {
+  // HGETALL key
+  rpc Hgetall(HgetallRequest) returns (HgetallResponse);
+}
+
+message HgetallRequest {
+  bytes key = 1;
+}
+
+message HgetallResponse {
+  // Empty when the key does not exist. A list of pairs, not a proto `map`:
+  // hash fields are binary and proto map keys cannot be `bytes`.
+  repeated HashField fields = 1;
+}
+
+message HashField {
+  bytes field = 1;
+  bytes value = 2;
+}
