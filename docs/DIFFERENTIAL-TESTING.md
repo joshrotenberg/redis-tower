@@ -88,6 +88,9 @@ default has no response deadline, so applications must configure one.
 The [planned pause and late-reply scenarios](https://github.com/joshrotenberg/redis-tower/blob/main/crates/redis-chaos-tests/README.md#planned-pause-and-late-reply-scenarios)
 separate a worker timeout, which retires the socket, from caller cancellation
 after dispatch, when a healthy worker can still drain the reply.
+The [planned relay scenarios](https://github.com/joshrotenberg/redis-tower/blob/main/crates/redis-chaos-tests/README.md#planned-reply-blackhole-and-jitter-scenarios)
+compare dropping and delaying the same pipeline's replies. The relay can
+observe a successful INCR even when the caller never receives its result.
 
 ## Reproduction
 
