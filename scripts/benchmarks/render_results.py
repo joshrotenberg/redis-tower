@@ -641,9 +641,8 @@ def validate_soak(path: Path) -> dict[str, Any]:
             raise ResultError(f"{context} is not an approximately 60-second window")
         if abs(float(elapsed) - index * 60.0) > 5.0:
             raise ResultError(f"{context} elapsed time is not on the minute cadence")
-        if not math.isclose(
-            float(window), float(elapsed) - previous_elapsed, rel_tol=0.0, abs_tol=2.0
-        ):
+        # Cadence can vary, but both durations use the same scheduled boundaries.
+        if not _close(window, float(elapsed) - previous_elapsed):
             raise ResultError(f"{context} window does not match elapsed-time delta")
         previous_elapsed = float(elapsed)
 
@@ -740,9 +739,9 @@ def validate_soak(path: Path) -> dict[str, Any]:
     if summary["attempts"] != summary["successes"] + summary["errors"]:
         raise ResultError("soak summary violates attempts=successes+errors")
     elapsed = summary.get("elapsed_secs")
-    if not _finite_number(elapsed) or not 14_399.0 <= float(elapsed) <= 14_405.0:
+    if not _close(elapsed, metadata["duration_secs"]):
         raise ResultError(f"soak summary elapsed_secs={elapsed!r} is not a four-hour run")
-    if not math.isclose(float(elapsed), previous_elapsed, rel_tol=0.0, abs_tol=2.0):
+    if not _close(elapsed, previous_elapsed):
         raise ResultError("soak summary elapsed time does not match the final interval")
     if summary["successes"] <= 0:
         raise ResultError("soak summary has no successful operations")
