@@ -52,7 +52,10 @@ Publication mode then runs one standalone four-hour GET-validation soak with a
 same-port Redis SIGKILL/restart halfway through. The validator requires exactly
 240 approximately one-minute windows, complete operation/rate/latency/RSS
 accounting, and exactly one ordered chaos, reconnect, and recovery lifecycle.
-Every interval must continue completing successful work; errors are accepted
+Each window must cover the time since the previous interval ended, starting
+at zero. The final interval and summary must both end at 14,400 seconds.
+This catches gaps and overlaps even when the window lengths add up to four hours.
+Every interval must continue completing successful work. Errors are accepted
 only in the bounded chaos/recovery interval. The mean RSS of the final ten
 minutes may grow by at most the larger of 16 MiB or 50% relative to the first
 ten minutes.

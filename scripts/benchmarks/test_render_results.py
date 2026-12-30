@@ -199,6 +199,12 @@ def soak_fixture(
     return [metadata, *intervals, summary]
 
 
+def set_soak_window(record: dict[str, Any], seconds: float) -> None:
+    record["window_secs"] = seconds
+    record["ops_per_sec"] = record["successes"] / seconds
+    record["attempted_ops_per_sec"] = record["attempts"] / seconds
+
+
 def write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
     path.write_text(
         "\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8"
@@ -693,6 +699,41 @@ class ResultTests(unittest.TestCase):
             path = Path(temporary) / "soak.jsonl"
             write_jsonl(path, records)
             self.assertEqual(render_results.validate_soak(path), records[-1])
+
+    def test_soak_requires_contiguous_windows_even_when_durations_sum_to_four_hours(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "soak.jsonl"
+            for offset in (-0.001, 0.001):
+                with self.subTest(offset=offset):
+                    records = soak_fixture()
+                    set_soak_window(records[1], 60.0 + offset)
+                    set_soak_window(records[2], 60.0 - offset)
+                    write_jsonl(path, records)
+                    with self.assertRaisesRegex(render_results.ResultError, "interval 1 window"):
+                        render_results.validate_soak(path)
+
+                    # Uneven windows are fine when they share the same boundary.
+                    records[1]["elapsed_secs"] = records[1]["window_secs"]
+                    write_jsonl(path, records)
+                    self.assertEqual(render_results.validate_soak(path), records[-1])
+
+    def test_soak_requires_the_last_boundary_and_summary_to_cover_four_hours(self) -> None:
+        records = soak_fixture()
+        records[-2]["elapsed_secs"] = 14_399.0
+        set_soak_window(records[-2], 59.0)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "soak.jsonl"
+            write_jsonl(path, records)
+            with self.assertRaisesRegex(render_results.ResultError, "final interval"):
+                render_results.validate_soak(path)
+
+            summary = records[-1]
+            summary["elapsed_secs"] = 14_399.0
+            summary["ops_per_sec"] = summary["successes"] / 14_399.0
+            summary["attempted_ops_per_sec"] = summary["attempts"] / 14_399.0
+            write_jsonl(path, records)
+            with self.assertRaisesRegex(render_results.ResultError, "four-hour run"):
+                render_results.validate_soak(path)
 
     def test_soak_rejects_duplicate_interval_and_summary_fields(self) -> None:
         lines = [json.dumps(row) for row in soak_fixture()]
@@ -1349,6 +1390,25 @@ class ManifestTests(unittest.TestCase):
                 artifact_manifest.ManifestError, "does not match raw evidence"
             ):
                 artifact_manifest.finalize(context["result_dir"])
+
+    def test_publication_refuses_to_seal_a_soak_missing_eight_minutes(self) -> None:
+        records = soak_fixture()
+        for interval in records[1:-1]:
+            set_soak_window(interval, 58.0)
+        spec = next(
+            item for item in artifact_manifest.checkpoint_specs("publication")
+            if item["kind"] == "standalone-soak"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            checkpoint = Path(temporary)
+            write_jsonl(checkpoint / spec["result_name"], records)
+            (checkpoint / "stderr.log").touch()
+            with self.assertRaisesRegex(artifact_manifest.ManifestError, "interval 1 window"):
+                artifact_manifest.finalize_checkpoint(
+                    checkpoint, spec["name"], "publication", "a" * 64,
+                    artifact_manifest.expected_command(spec),
+                )
+            self.assertFalse((checkpoint / "checkpoint.json").exists())
 
     def test_publication_inventory_adds_only_validated_soak_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
